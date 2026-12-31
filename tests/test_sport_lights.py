@@ -811,6 +811,16 @@ def test_ambience_colours():
     assert bengals[0][0] == 255 and bengals[1] == (255, 255, 255)
 
 
+def test_every_team_has_distinct_colours():
+    # Shades reported by ESPN: twins count once, black and grey never do.
+    assert len(effects.ambience("Chiefs", ["be1415", "e31837"])) == 2
+    assert len(effects.ambience("Titans", ["2f95dd", "4b92db"])) == 2
+    assert len(effects.ambience("Bills", ["04407f", "c60c30"])) == 3
+    for team in ("Bears", "Falcons", "Saints"):
+        first, second = effects.dominants(team, effects.ambience(team, ["000000"]))
+        assert first != second and first != (255, 255, 255)
+
+
 def test_parser():
     assert len(NHL) == 32 and len(NFL) == 32
     old, new = event("MTL", "1", "post", "1", hours=-20), event("MTL", eid="2")

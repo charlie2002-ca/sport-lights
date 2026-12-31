@@ -47,12 +47,25 @@ def _to_rgb(color) -> RGB:
     return (round(r * 255), round(g * 255), round(b * 255))
 
 
+# Teams whose colours are chosen here: ESPN gives them only black, or one shade.
+OWN_COLORS = {
+    "Canadiens": [(240, 1000), WHITE, (0, 1000)],
+    "Bengals": [(18, 1000), DARK, WHITE, DARK],
+    "Bears": [(218, 1000), (18, 1000), WHITE],
+    "Falcons": [(350, 1000), DARK, WHITE, DARK],
+    "Saints": [(42, 850), DARK, WHITE, DARK],
+}
+
+
+def _hue_gap(one: int, other: int) -> int:
+    gap = abs(one - other) % 360
+    return min(gap, 360 - gap)
+
+
 def team_colors(name: str, reported: list[str]) -> list:
     """Return vivid colours: a bulb cannot show navy, and black is just off."""
-    if name == "Canadiens":
-        return [(240, 1000), WHITE, (0, 1000)]
-    if name == "Bengals":
-        return [(18, 1000), DARK, WHITE, DARK]
+    if name in OWN_COLORS:
+        return list(OWN_COLORS[name])
     bright, dark = [], False
     for value in reported:
         try:
@@ -64,7 +77,8 @@ def team_colors(name: str, reported: list[str]) -> list:
             dark = True
         elif saturation >= 0.25:
             color = (round(hue * 360) % 360, max(850, round(saturation * 1000)))
-            if color not in bright:
+            # Two shades of one colour look the same on a bulb.
+            if all(_hue_gap(color[0], other[0]) >= 20 for other in bright):
                 bright.append(color)
     bright.append(WHITE)
     if dark or len(bright) == 1:
