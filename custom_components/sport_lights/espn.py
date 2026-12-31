@@ -1,16 +1,23 @@
-"""Read one team's game from ESPN's public scoreboard."""
+"""Read games and plays from ESPN's public pages."""
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
-from .const import ALIASES
+from .const import ALIASES, SPORTS, TEAMS
 
 BASE = "https://site.api.espn.com/apis/site/v2/sports"
+CORE = "https://sports.core.api.espn.com/v2/sports"
 TIMEOUT = ClientTimeout(total=10)
+EASTERN = ZoneInfo("America/New_York")  # how ESPN dates its boards
+DAYS = ("lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim.")
+AHEAD = timedelta(hours=24)
+PAGE = 25
 
 
 class EspnError(Exception):
@@ -18,105 +25,157 @@ class EspnError(Exception):
 
 
 @dataclass(frozen=True)
-class Opponent:
-    """The other side of the game."""
+class Team:
+    """One side of a game."""
 
-    abbr: str
-    name: str
+    id: str
+    name: str  # as in our catalogue, which has its colours
     score: int | None
-    colors: list[str]
+    colors: list[str] = field(default_factory=list)
+
+    @property
+    def short(self) -> str:
+        """Drop the city given to tell two leagues' teams apart."""
+        return self.name.split(" (")[0]
 
 
 @dataclass(frozen=True)
 class Game:
     """The parts of a game that matter here."""
 
+    league: str
     event_id: str
     state: str  # pre, in, post
-    start: datetime | None
-    score: int | None
-    period: int | None
-    clock: str | None
-    opponent: Opponent | None = None
+    start: datetime
+    away: Team
+    home: Team
+    period: int | None = None
+    clock: str | None = None
+    penalty_id: str | None = None  # the last play, when it is a penalty
+
+    @property
+    def sport(self) -> str:
+        return SPORTS[self.league]
+
+    @property
+    def teams(self) -> tuple[Team, Team]:
+        return (self.away, self.home)
+
+    @property
+    def day(self) -> str:
+        """Return the date of the board that lists this game."""
+        return self.start.astimezone(EASTERN).strftime("%Y%m%d")
+
+    def label(self, zone) -> str:
+        """Name the game the same way from its announcement to its end."""
+        at = self.start.astimezone(zone)
+        when = f"{DAYS[at.weekday()]} {at.hour} h {at:%M}"
+        return f"{self.away.short} @ {self.home.short}, {when}"
 
 
 @dataclass(frozen=True)
-class Snapshot:
-    """A team's game, if any, and its colours."""
+class Play:
+    """One line of the play-by-play."""
 
-    game: Game | None = None
-    colors: list[str] = field(default_factory=list)
+    id: str
+    kind: str
+    at: datetime | None  # when it really happened
+    period: int | None
+    clock: str | None
+    team_id: str | None
+    points: int  # 0 unless it scored
+    score: dict[str, int | None]  # home and away, after the play
+    penalty: bool
 
 
-def _score(value) -> int | None:
-    if isinstance(value, dict):  # the team endpoint nests it
-        value = value.get("value", value.get("displayValue"))
+def _int(value) -> int | None:
     try:
         return int(float(value))
     except (TypeError, ValueError):
         return None
 
 
-def _colors(team: dict) -> list[str]:
-    return [team[key] for key in ("color", "alternateColor") if team.get(key)]
-
-
-def _abbr(team: dict) -> str | None:
-    abbr = team.get("abbreviation")
-    return ALIASES.get(abbr, abbr)
-
-
-def _opponent(sides: list, own: dict) -> Opponent | None:
-    for side in sides:
-        team = side.get("team") or {}
-        if side is not own and (abbr := _abbr(team)):
-            name = team.get("shortDisplayName") or team.get("displayName") or abbr
-            return Opponent(abbr, name, _score(side.get("score")), _colors(team))
-    return None
-
-
-def parse_events(events, abbr: str) -> Snapshot:
-    """Pick the team's game: the live one first, then the next, then the last."""
+def _when(value) -> datetime | None:
     try:
-        return _parse(events, abbr)
-    except (AttributeError, TypeError, ValueError) as err:
-        raise EspnError(f"unexpected answer: {err}") from err
+        at = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return at if at.tzinfo else None
 
 
-def _parse(events, abbr: str) -> Snapshot:
-    found = []
-    for event in events or []:
-        for competition in event.get("competitions") or []:
-            sides = competition.get("competitors") or []
-            for side in sides:
-                team = side.get("team") or {}
-                if _abbr(team) != abbr:
-                    continue
-                status = competition.get("status") or event.get("status") or {}
-                try:
-                    start = datetime.fromisoformat(
-                        str(event.get("date") or competition.get("date"))
-                    )
-                except ValueError:
-                    start = None
-                game = Game(
-                    event_id=str(event.get("id")),
-                    state=(status.get("type") or {}).get("state", "pre"),
-                    start=start,
-                    score=_score(side.get("score")),
-                    period=status.get("period"),
-                    clock=status.get("displayClock"),
-                    opponent=_opponent(sides, side),
-                )
-                found.append(Snapshot(game, _colors(team)))
-    order = {"in": 0, "pre": 1, "post": 2}
-    found.sort(
-        key=lambda s: (
-            order.get(s.game.state, 3),
-            s.game.start.timestamp() if s.game.start else 0,
-        )
+def _team(league: str, side: dict) -> Team:
+    team = side["team"]
+    abbr = team.get("abbreviation", "?")
+    abbr = ALIASES.get(abbr, abbr)
+    name = TEAMS.get((league, abbr)) or team.get("shortDisplayName") or abbr
+    colors = [team[key] for key in ("color", "alternateColor") if team.get(key)]
+    return Team(str(team.get("id")), name, _int(side.get("score")), colors)
+
+
+def _game(league: str, event: dict) -> Game | None:
+    competition = event["competitions"][0]
+    sides = {side.get("homeAway"): side for side in competition["competitors"]}
+    start = _when(event.get("date"))
+    if start is None or "home" not in sides or "away" not in sides:
+        return None
+    status = competition.get("status") or event.get("status") or {}
+    last = (competition.get("situation") or {}).get("lastPlay") or {}
+    kind = (last.get("type") or {}).get("text") or ""
+    penalty = kind == "Penalty" or "PENALTY" in (last.get("text") or "")
+    return Game(
+        league=league,
+        event_id=str(event["id"]),
+        state=(status.get("type") or {}).get("state", "pre"),
+        start=start,
+        away=_team(league, sides["away"]),
+        home=_team(league, sides["home"]),
+        period=status.get("period"),
+        clock=status.get("displayClock"),
+        penalty_id=str(last.get("id")) if penalty else None,
     )
-    return found[0] if found else Snapshot()
+
+
+def parse_games(league: str, events) -> list[Game]:
+    """Read a board, leaving out what cannot be understood."""
+    games = []
+    for event in events or []:
+        try:
+            game = _game(league, event)
+        except (AttributeError, IndexError, KeyError, TypeError):
+            continue
+        if game:
+            games.append(game)
+    return games
+
+
+def parse_plays(items) -> list[Play]:
+    """Read a page of plays."""
+    plays = []
+    for item in items or []:
+        try:
+            text = item.get("text") or ""
+            team = (item.get("team") or {}).get("$ref") or ""
+            plays.append(
+                Play(
+                    id=str(item["id"]),
+                    kind=(item.get("type") or {}).get("text") or "",
+                    at=_when(item.get("wallclock")),
+                    period=(item.get("period") or {}).get("number"),
+                    clock=(item.get("clock") or {}).get("displayValue"),
+                    team_id=team.partition("/teams/")[2].partition("?")[0] or None,
+                    points=(_int(item.get("scoreValue")) or 1)
+                    if item.get("scoringPlay")
+                    else 0,
+                    score={
+                        "home": _int(item.get("homeScore")),
+                        "away": _int(item.get("awayScore")),
+                    },
+                    penalty=bool(item.get("isPenalty")) or "PENALTY" in text,
+                )
+            )
+        except (AttributeError, KeyError, TypeError):
+            continue
+    return plays
 
 
 async def _get(session: ClientSession, url: str) -> dict:
@@ -131,44 +190,68 @@ async def _get(session: ClientSession, url: str) -> dict:
     return data
 
 
-async def fetch(
-    session: ClientSession,
-    sport: str,
-    league: str,
-    abbr: str,
-    live_event: str | None = None,
-) -> Snapshot:
-    """Return the team's current or next game.
+async def _board(session: ClientSession, league: str, day: str) -> list[Game]:
+    url = f"{BASE}/{SPORTS[league]}/{league}/scoreboard?dates={day}"
+    return parse_games(league, (await _get(session, url)).get("events"))
 
-    live_event is the game being followed: its final score is still wanted when
-    it has just ended, since an overtime goal ends the game.
-    """
-    root = f"{BASE}/{sport}/{league}"
-    data = await _get(session, f"{root}/scoreboard")
-    snapshot = parse_events(data.get("events"), abbr)
-    if snapshot.game is not None and (
-        snapshot.game.state != "post" or snapshot.game.event_id == live_event
-    ):
-        return snapshot
-    if live_event:
-        # The board moved on to the next day before the game was over.
-        try:
-            event = await _get(session, f"{root}/scoreboard/{live_event}")
-            followed = parse_events([event], abbr)
-        except EspnError:
-            followed = Snapshot()
-        if followed.game is not None:
-            return followed
-    # Not on today's board: the team page knows the next game and the colours.
-    try:
-        team = (await _get(session, f"{root}/teams/{abbr.lower()}")).get("team")
-    except EspnError:
-        if snapshot.game is not None:
-            return snapshot
-        raise
-    if not isinstance(team, dict):
-        raise EspnError("unexpected team page")
-    upcoming = parse_events(team.get("nextEvent"), abbr)
-    colors = snapshot.colors or upcoming.colors or _colors(team)
-    game = upcoming.game if upcoming.game else snapshot.game
-    return Snapshot(game, colors)
+
+async def upcoming(session: ClientSession, now: datetime) -> list[Game]:
+    """Return the games on now or in the next day, soonest first."""
+    today = now.astimezone(EASTERN)
+    # Before dawn, last night's late games may still be on.
+    first = -1 if today.hour < 6 else 0
+    days = [(today + timedelta(days=n)).strftime("%Y%m%d") for n in range(first, 2)]
+    boards = await asyncio.gather(
+        *(_board(session, league, day) for league in SPORTS for day in days),
+        return_exceptions=True,
+    )
+    good = [board for board in boards if isinstance(board, list)]
+    if not good:
+        raise EspnError(f"no board: {boards[0]}")
+    games = {
+        game.event_id: game
+        for board in good
+        for game in board
+        if game.state == "in"
+        or (game.state == "pre" and now - AHEAD / 4 < game.start < now + AHEAD)
+    }
+    return sorted(games.values(), key=lambda g: (g.state != "in", g.start, g.event_id))
+
+
+async def follow(
+    session: ClientSession, league: str, day: str, event_id: str
+) -> Game | None:
+    """Return one game as it stands, or None if ESPN no longer has it."""
+    for game in await _board(session, league, day):
+        if game.event_id == event_id:
+            return game
+    url = f"{BASE}/{SPORTS[league]}/{league}/scoreboard/{event_id}"
+    games = parse_games(league, [await _get(session, url)])
+    return games[0] if games else None
+
+
+class Plays:
+    """The end of a game's play-by-play, read page by page."""
+
+    def __init__(self, session: ClientSession, game: Game) -> None:
+        self._session = session
+        self._url = (
+            f"{CORE}/{game.sport}/leagues/{game.league}/events/{game.event_id}"
+            f"/competitions/{game.event_id}/plays?limit={PAGE}&page="
+        )
+        self._page = 1
+
+    async def read(self) -> list[Play]:
+        """Return the latest plays, known ones included as they get amended."""
+        data = await _get(self._session, f"{self._url}{self._page}")
+        plays = parse_plays(data.get("items"))
+        last = _int(data.get("pageCount")) or 1
+        if last > self._page:
+            # The page just read is complete now; the news is on the last one.
+            self._page = last
+            data = await _get(self._session, f"{self._url}{last}")
+            plays += parse_plays(data.get("items"))
+        elif self._page > 1 and len(plays) < 5:
+            data = await _get(self._session, f"{self._url}{self._page - 1}")
+            plays = parse_plays(data.get("items")) + plays
+        return plays

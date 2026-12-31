@@ -11,7 +11,10 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
     async_add_entities(
         [
             CalibrateButton(entry, "calibrate"),
+            ShiftButton(entry, "sooner", -5),
+            ShiftButton(entry, "later", 5),
             GoalTestButton(entry, "test"),
+            PenaltyTestButton(entry, "test_penalty"),
             AmbienceTestButton(entry, "test_ambience"),
         ]
     )
@@ -42,3 +45,25 @@ class AmbienceTestButton(SportLightsEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self.manager.test_ambience()
+
+
+class PenaltyTestButton(SportLightsEntity, ButtonEntity):
+    """Show the penalty light right away."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    async def async_press(self) -> None:
+        await self.manager.test_penalty()
+
+
+class ShiftButton(SportLightsEntity, ButtonEntity):
+    """Correct the delay when the stream drifts."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, entry, key: str, seconds: int) -> None:
+        super().__init__(entry, key)
+        self._seconds = seconds
+
+    async def async_press(self) -> None:
+        self.manager.shift(self._seconds)

@@ -1,52 +1,39 @@
-"""Follow the chosen team and flash the lights when it scores."""
+"""Follow the chosen game and light things up when the TV shows it."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import time
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from statistics import median
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import (
-    ATTR_ENTITY_ID,
-    STATE_OFF,
-    STATE_ON,
-    STATE_UNAVAILABLE,
-    STATE_UNKNOWN,
-)
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later
-from homeassistant.helpers.state import async_reproduce_state
-from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import espn
 from .const import (
     AMBIENCE_BOTH,
     AMBIENCE_NONE,
-    CALIBRATION_MARGIN,
     CONF_FIELD_GOALS,
-    CONF_LIGHTS,
-    CONF_OPPONENT_LIGHTS,
     CONF_PHONE,
-    CONF_STOP_AFTER,
-    CONF_TEAMS,
     DEFAULT_DELAY,
     DEFAULT_FADE_SPEED,
     DEFAULT_TEAMS,
-    DOMAIN,
     EFFECT_TEAM,
-    FLASH_SECONDS,
     MAX_DELAY,
-    NO_TEAM,
-    TEAMS,
+    NEUTRAL,
+    NO_GAME,
+    PENALTY_SECONDS,
 )
-from .effects import Effect, ambience, build, dominants, fade
+from .effects import ambience, build
+from .lights import Lights
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,27 +41,40 @@ LIVE_POLL = 5
 SOON_POLL = 20
 IDLE_POLL = 600
 ERROR_POLL = 60
+LIST_POLL = 1800
 SOON = timedelta(minutes=10)
 STALE = timedelta(minutes=3)
-CALL_TIMEOUT = 15
-CALIBRATION_TIMEOUT = 180
-SCENE = "Scene"
 PREVIEW_SECONDS = 30
-AMBIENCE_BRIGHTNESS = 50
+CALIBRATION_TIMEOUT = 180
+CLOCK_FALLBACK = 60
+DEFAULT_LAG = 15  # seconds ESPN takes, until measured
+SAME_GOAL = timedelta(minutes=5)
+SAME_PENALTY = timedelta(seconds=20)
+LATE_GOAL = 90
+LATE_PENALTY = 30
 
 
 @dataclass
-class Saved:
-    """How bulbs were, and the scene recipes they held."""
+class Goal:
+    """A goal, as told by the board, by the plays, or by both."""
 
-    states: dict[str, State] = field(default_factory=dict)
-    codes: dict[str, str] = field(default_factory=dict)  # light -> text entity
-    before: dict[str, str] = field(default_factory=dict)  # light -> recipe
+    team: str
+    score: int
+    seen: datetime
+    at: datetime  # when it happened, or our best guess
+    exact: bool
+    on_board: bool = False
 
 
-def _scores(game: espn.Game) -> dict[str, int | None]:
-    other = game.opponent
-    return {"own": game.score, "opponent": other.score if other else None}
+@dataclass(frozen=True)
+class Resume:
+    """The game to go back to after a restart."""
+
+    league: str
+    event_id: str
+    day: str
+    label: str
+    side: str
 
 
 class SportLights:
@@ -83,35 +83,43 @@ class SportLights:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
         self.config = {**entry.data, **entry.options}
-        self.team = NO_TEAM
-        self.effect = EFFECT_TEAM
-        self.delay = DEFAULT_DELAY
+        self.lights = Lights(hass, self.config)
+        # Choices
         self.game: espn.Game | None = None
-        self.colors: list[str] = []
-        self.reachable = True
+        self.side = NEUTRAL
+        self.ambience = AMBIENCE_NONE
+        self.effect = EFFECT_TEAM
         self.opponent_goals = False
+        self.penalty_light = True
+        self.delay = DEFAULT_DELAY
+        self.fade_speed = DEFAULT_FADE_SPEED
+        # What ESPN says
+        self.games: list[espn.Game] = []
+        self.reachable = True
+        self._resume: Resume | None = None
+        self._plays: espn.Plays | None = None
+        self._plays_ok = False
+        self._first_plays = True
         self._read_at = dt_util.utcnow()
-        self._best = {"own": 0, "opponent": 0}
+        self._best: dict[str, int] = {}
+        self._goals: list[Goal] = []
+        self._penalties: list[datetime] = []
+        self._known: set[str] = set()
+        self._lags: deque[float] = deque(maxlen=20)
+        # Machinery
         self._listeners: list[Callable[[], None]] = []
         self._timer: CALLBACK_TYPE | None = None
+        self._list_timer: CALLBACK_TYPE | None = None
         self._tasks: set[asyncio.Task] = set()
-        self._goals: set[asyncio.Task] = set()
-        self._flash_lock = asyncio.Lock()
-        self._poll_lock = asyncio.Lock()
-        self._clock_moved = asyncio.Event()
-        self._pressed = asyncio.Event()
-        self._calibration: asyncio.Task | None = None
-        self.ambience = AMBIENCE_NONE
-        self.fade_speed = DEFAULT_FADE_SPEED
-        self._started = False
-        self._looked = False
-        self._previewing = False
-        self._preview: asyncio.Task | None = None
-        self._ambient: Saved | None = None
-        self._painted: set[str] = set()
-        self._scheme: tuple | None = None
+        self._events: set[asyncio.Task] = set()
         self._ending: asyncio.Task | None = None
-        self._store: Store[dict] = Store(hass, 1, f"{DOMAIN}.ambience")
+        self._preview: asyncio.Task | None = None
+        self._calibration: asyncio.Task | None = None
+        self._poll_lock = asyncio.Lock()
+        self._pressed = asyncio.Event()
+        self._mark: asyncio.Future[tuple[datetime, str]] | None = None
+        self._board_clock: tuple[datetime, str | None, datetime] | None = None
+        self._started = False
 
     # Entities
 
@@ -126,41 +134,87 @@ class SportLights:
         for listener in list(self._listeners):
             listener()
 
+    def _label(self, game: espn.Game) -> str:
+        return game.label(dt_util.get_default_time_zone())
+
     @property
-    def teams(self) -> list[str]:
-        """Return the teams offered by the selector."""
-        return [t for t in self.config.get(CONF_TEAMS, DEFAULT_TEAMS) if t in TEAMS]
+    def game_label(self) -> str:
+        """Return the chosen game as listed."""
+        if self.game:
+            return self._label(self.game)
+        return self._resume.label if self._resume else NO_GAME
+
+    @property
+    def game_options(self) -> list[str]:
+        """Return the games to choose from, the chosen one always included."""
+        labels = [NO_GAME, *(self._label(game) for game in self.games)]
+        return list(dict.fromkeys([*labels, self.game_label]))
+
+    @property
+    def side_options(self) -> list[str]:
+        """Return who can be cheered for."""
+        if self.game:
+            return [NEUTRAL, *(team.short for team in self.game.teams)]
+        return list(dict.fromkeys([NEUTRAL, self.side]))
+
+    @property
+    def memory(self) -> dict[str, str]:
+        """Return what is needed to find the game again after a restart."""
+        if self.game:
+            game = self.game
+            return {"league": game.league, "event_id": game.event_id, "day": game.day}
+        if back := self._resume:
+            return {"league": back.league, "event_id": back.event_id, "day": back.day}
+        return {}
+
+    @property
+    def lag(self) -> int | None:
+        """Return how many seconds ESPN has been taking."""
+        return round(median(self._lags)) if self._lags else None
+
+    @property
+    def status(self) -> str:
+        """Describe the game without its score, which would spoil it."""
+        if not self.reachable:
+            return "ESPN inaccessible"
+        if self._resume:
+            return "Recherche du match"
+        if self.game is None:
+            return "Aucun match choisi"
+        if self.game.state == "in":
+            return "En cours"
+        if self.game.state == "post":
+            return "Terminé"
+        local = dt_util.as_local(self.game.start)
+        return f"Commence à {local.hour} h {local:%M}"
+
+    @property
+    def _mine(self) -> espn.Team | None:
+        """Return the team cheered for; None when neutral."""
+        teams = self.game.teams if self.game else ()
+        return next((team for team in teams if team.short == self.side), None)
 
     # Life cycle
 
-    async def load(self) -> None:
-        """Recall how the bulbs were if we stopped during the ambience."""
-        if data := await self._store.async_load():
-            states = [State.from_dict(item) for item in data["states"]]
-            self._ambient = Saved(
-                {state.entity_id: state for state in states if state},
-                data["codes"],
-                data["before"],
-            )
-
     @callback
     def start(self, _hass: HomeAssistant) -> None:
-        """Prepare the bulbs once Home Assistant runs."""
+        """Begin once Home Assistant runs and the bulbs are there."""
         self._started = True
-        self._spawn(self._sync_ambience(), "ambience")
-        self._enable_scene_codes()
+        self.lights.enable_scene_codes()
+        self.refresh_ambience()
+        self._spawn(self._list_games(), "games")
 
     async def stop(self) -> None:
-        """Cancel everything; a flash in progress still restores the lights."""
-        if self._timer:
-            self._timer()
-            self._timer = None
+        """Cancel everything; whatever plays still restores the lights."""
+        for timer in (self._timer, self._list_timer):
+            if timer:
+                timer()
+        self._timer = self._list_timer = None
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        async with self._flash_lock:
-            await self._end_ambience()
+        await self.lights.end()
 
     def _spawn(self, coro, name: str) -> asyncio.Task:
         task = self.hass.async_create_background_task(coro, f"sport_lights {name}")
@@ -168,539 +222,450 @@ class SportLights:
         task.add_done_callback(self._tasks.discard)
         return task
 
-    # Following a team
+    # Choosing
+
+    async def _list_games(self, _now=None) -> None:
+        wait = LIST_POLL
+        try:
+            self.games = await espn.upcoming(
+                async_get_clientsession(self.hass), dt_util.utcnow()
+            )
+        except Exception as err:  # noqa: BLE001 - whatever ESPN does, try again
+            _LOGGER.warning("Cannot list the games: %s", err)
+            wait = ERROR_POLL
+            if self.game is None:
+                self.reachable = False
+        else:
+            if self.game is None:
+                self.reachable = True
+        if self._list_timer:
+            self._list_timer()
+
+        @callback
+        def again(_now) -> None:
+            self._list_timer = None
+            self._spawn(self._list_games(), "games")
+
+        self._list_timer = async_call_later(self.hass, wait, again)
+        self._changed()
 
     @callback
-    def choose(self, team: str, *, announce: bool = True) -> None:
-        """Follow another team, or none."""
-        for task in list(self._goals):
-            task.cancel()
-        self.team = team
-        self.game = None
-        self._looked = False
-        self.colors = []
+    def choose_game(self, label: str) -> None:
+        """Follow the game with this label, or none."""
+        if label != NO_GAME and label == self.game_label:
+            return
+        game = next((g for g in self.games if self._label(g) == label), None)
+        self._follow(game)
+
+    @callback
+    def resume(self, back: Resume) -> None:
+        """Go back to the game followed before a restart."""
+        self._follow(None, back)
+
+    @callback
+    def choose_side(self, side: str) -> None:
+        """Cheer for a team, or for the show."""
+        self.side = side
+        self._changed()
+        self.refresh_ambience()
+
+    @callback
+    def _follow(self, game: espn.Game | None, back: Resume | None = None) -> None:
+        for task in (*self._events, self._ending, self._calibration):
+            if task:
+                task.cancel()
+        self._ending = None
+        self._resume = back
+        self._take(game)
+        self.side = back.side if back else self._favourite(game)
         self.reachable = True
         if self._timer:
             self._timer()
             self._timer = None
         self._changed()
-        if self._ending:
-            self._ending.cancel()
-            self._ending = None
         self.refresh_ambience()
-        if team in TEAMS:
-            self._spawn(self._first_look(team, announce), "team")
+        if game or back:
+            self._spawn(self.poll(), "game")
+        elif self._started:
+            self._spawn(self._list_games(), "games")
 
-    async def _first_look(self, team: str, announce: bool) -> None:
-        await self.poll()
-        if announce and team == self.team:
-            await self.notify(team, self.status)
+    def _take(self, game: espn.Game | None) -> None:
+        """Start afresh with a game; its score so far is no news."""
+        self.game = game
+        self._plays = None
+        self._plays_ok = False
+        self._first_plays = True
+        self._read_at = dt_util.utcnow()
+        self._best = {team.id: team.score or 0 for team in game.teams} if game else {}
+        self._goals.clear()
+        self._penalties.clear()
+        self._known.clear()
+        self._lags.clear()
 
-    @property
-    def opponent(self) -> str | None:
-        """Return the other team's name, as in our own list when it is there."""
-        if self.team not in TEAMS or not self.game or not self.game.opponent:
-            return None
-        other = self.game.opponent
-        key = (*TEAMS[self.team][:2], other.abbr)
-        return next((name for name, team in TEAMS.items() if team == key), other.name)
+    @staticmethod
+    def _favourite(game: espn.Game | None) -> str:
+        teams = game.teams if game else ()
+        liked = [team.short for team in teams if team.name in DEFAULT_TEAMS]
+        return liked[0] if len(liked) == 1 else NEUTRAL
 
-    @property
-    def status(self) -> str:
-        """Describe the game without its score, which would spoil it."""
-        if self.team not in TEAMS:
-            return "Aucune équipe choisie"
-        if not self.reachable:
-            return "Pointage inaccessible"
-        game = self.game
-        if game is None:
-            return "Aucun match prévu"
-        versus = f" contre {self.opponent}" if self.opponent else ""
-        if game.state == "in":
-            return f"Match en cours{versus}"
-        if game.state == "post":
-            return "Match terminé"
-        if game.start is None:
-            return "Match à venir"
-        local = dt_util.as_local(game.start)
-        return f"Prochain match{versus} : {local:%d/%m} à {local.hour} h {local:%M}"
+    # Following
 
-    async def poll(self, _now=None) -> None:
-        """Read the scoreboard and plan the next reading."""
+    async def poll(self) -> None:
+        """Read the game and plan the next reading."""
         async with self._poll_lock:
-            team = self.team
-            if team not in TEAMS:
+            game, back = self.game, self._resume
+            if game is None and back is None:
                 return
-            live = self.game.event_id if self.game and self.game.state == "in" else None
-            wait = ERROR_POLL
+            session = async_get_clientsession(self.hass)
+            target = game or back
+            plays: list[espn.Play] | None = None
+            wait = LIVE_POLL * 2 if game and game.state == "in" else ERROR_POLL
             try:
-                snapshot = await espn.fetch(
-                    async_get_clientsession(self.hass), *TEAMS[team], live_event=live
+                now = dt_util.utcnow()
+                reading = espn.follow(
+                    session, target.league, target.day, target.event_id
                 )
-            except Exception as err:  # noqa: BLE001 - whatever ESPN does, keep following
+                if game and (game.state == "in" or now >= game.start):
+                    new, plays = await asyncio.gather(reading, self._read_plays(game))
+                else:
+                    new = await reading
+            except Exception as err:  # noqa: BLE001 - whatever ESPN does, go on
                 if self.reachable:
-                    _LOGGER.warning("Cannot read the %s score: %s", team, err)
-                if team == self.team:
-                    self.reachable = False
-                if live:
-                    wait = LIVE_POLL * 2
+                    _LOGGER.warning("Cannot read the game: %s", err)
+                if (self.game, self._resume) != (game, back):
+                    return
+                self.reachable = False
             else:
-                if team == self.team:
-                    self.reachable = True
-                    self._looked = True
-                    self._update(snapshot)
-                    wait = self._interval()
-                    self._follow_ambience(ended=bool(live) and not self._live)
-            if team != self.team:
-                return  # the newer choice does its own reading
+                if (self.game, self._resume) != (game, back):
+                    return  # the newer choice does its own reading
+                self.reachable = True
+                if new is None:
+                    self._follow(None)
+                    return
+                if back:
+                    self._resume = None
+                    self._take(new)
+                    self.refresh_ambience()
+                else:
+                    self.game = new
+                    self._hear_plays(plays)
+                    self._hear_board(game, new)
+                if new.state == "post" and not self._ending:
+                    self._ending = self._spawn(self._after_game(), "ending")
+                wait = self._interval(new)
+                if self.ambience != AMBIENCE_NONE:
+                    self.refresh_ambience()  # for bulbs that came back since
             if self._timer:
                 self._timer()
             self._timer = async_call_later(self.hass, wait, self._due)
             self._changed()
 
-    @property
-    def _live(self) -> bool:
-        return self.game is not None and self.game.state == "in"
-
     @callback
     def _due(self, _now) -> None:
         self._timer = None
-        self._spawn(self.poll(), "score")
+        self._spawn(self.poll(), "game")
 
-    def _interval(self) -> float:
-        game = self.game
-        if game is None or game.state == "post":
-            return IDLE_POLL
+    @staticmethod
+    def _interval(game: espn.Game) -> float:
         if game.state == "in":
             return LIVE_POLL
-        if game.start is None:
+        if game.state == "post":
             return IDLE_POLL
         left = (game.start - SOON - dt_util.utcnow()).total_seconds()
         return SOON_POLL if left <= 0 else min(IDLE_POLL, max(SOON_POLL, left))
 
-    @callback
-    def _update(self, snapshot: espn.Snapshot) -> None:
-        old, new = self.game, snapshot.game
-        # After sleeping through part of a game, old goals are no news.
-        now = dt_util.utcnow()
-        stale = now - self._read_at > STALE
-        self._read_at = now
-        self.game = new
-        self.colors = snapshot.colors or self.colors
-        if new is None:
-            return
-        if old is None or old.event_id != new.event_id:
-            # The first score seen is where counting starts, not a goal.
-            self._best = {side: s or 0 for side, s in _scores(new).items()}
-            return
-        if new.state == "in" and (old.period, old.clock) != (new.period, new.clock):
-            self._clock_moved.set()
-        if old.state != "in":
-            return
-        before, after = _scores(old), _scores(new)
-        for side in ("own", "opponent"):
-            if before[side] is None or after[side] is None:
-                continue
-            wanted = not stale and (side == "own" or self.opponent_goals)
-            if wanted and self._scored(before[side], after[side], self._best[side]):
-                self._announce_goal(side == "opponent")
-            self._best[side] = max(self._best[side], after[side])
-
-    @callback
-    def _announce_goal(self, opponent: bool) -> None:
-        task = self._spawn(self._goal(self.team, opponent), "goal")
-        self._goals.add(task)
-        task.add_done_callback(self._goals.discard)
-
-    def _scored(self, before: int, after: int, best: int) -> bool:
-        football = TEAMS[self.team][0] == "football"
-        least = (3 if self.config.get(CONF_FIELD_GOALS) else 6) if football else 1
-        if after - before < least:
-            return False
-        # A feed hiccup (3, 0, 3) is not a goal; one scored again after a
-        # refused goal (3, 2, 3) is.
-        return after > best or before >= best - (8 if football else 1)
-
-    async def _goal(self, team: str, opponent: bool) -> None:
-        # Kept now: the game may be over and gone once the wait ends.
-        name, colors = team, self.colors
-        if opponent and self.game and self.game.opponent:
-            name, colors = self.opponent, self.game.opponent.colors
-        await asyncio.sleep(self.delay)
-        if team == self.team and (self.opponent_goals or not opponent):
-            # Past the wait, changing team must not cut the flash short.
-            if task := asyncio.current_task():
-                self._goals.discard(task)
-            await self.flash(name, colors)
-
-    # Lights
-
-    def _bulbs(self) -> list[str]:
-        """Return every chosen bulb."""
-        return self._expand(
-            [
-                *self.config.get(CONF_LIGHTS, []),
-                *(self.config.get(CONF_OPPONENT_LIGHTS) or []),
-            ]
-        )
-
-    def _expand(self, lights: list[str]) -> list[str]:
-        """Replace groups by their members."""
-        bulbs: list[str] = []
-        pending = list(lights)
-        seen: set[str] = set()
-        while pending:
-            entity_id = pending.pop(0)
-            if entity_id in seen:
-                continue
-            seen.add(entity_id)
-            state = self.hass.states.get(entity_id)
-            members = state.attributes.get(ATTR_ENTITY_ID) if state else None
-            if isinstance(members, (list, tuple)):
-                pending.extend(members)
-            else:
-                bulbs.append(entity_id)
-        return bulbs
-
-    def _scene_code_entity(self, light: str) -> er.RegistryEntry | None:
-        """Return the Tuya Local text entity holding a bulb's scene code."""
-        registry = er.async_get(self.hass)
-        entry = registry.async_get(light)
-        if entry is None or entry.platform != "tuya_local" or not entry.device_id:
+    async def _read_plays(self, game: espn.Game) -> list[espn.Play] | None:
+        """Read the plays; the board alone will do if they cannot be had."""
+        if self._plays is None:
+            self._plays = espn.Plays(async_get_clientsession(self.hass), game)
+        try:
+            plays = await self._plays.read()
+        except Exception as err:  # noqa: BLE001 - never lose the board over this
+            if self._plays_ok:
+                _LOGGER.warning("Cannot read the plays: %s", err)
+            self._plays_ok = False
             return None
-        for other in er.async_entries_for_device(
-            registry, entry.device_id, include_disabled_entities=True
-        ):
-            if other.domain == "text" and (
-                other.translation_key == "scene" or "scene" in other.entity_id
-            ):
-                return other
-        return None
-
-    @callback
-    def _enable_scene_codes(self) -> None:
-        """Turn on the scene code entity Tuya Local leaves disabled."""
-        registry = er.async_get(self.hass)
-        for light in self._bulbs():
-            entry = self._scene_code_entity(light)
-            if entry and entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION:
-                registry.async_update_entity(entry.entity_id, disabled_by=None)
-
-    async def _call(self, domain: str, service: str, data: dict) -> None:
-        """Call an action; one failing bulb must not stop the others."""
-        try:
-            async with asyncio.timeout(CALL_TIMEOUT):
-                await self.hass.services.async_call(
-                    domain, service, data, blocking=True
-                )
-        except Exception as err:  # noqa: BLE001 - any bulb integration may raise anything
-            _LOGGER.warning("%s.%s failed: %r", domain, service, err)
-
-    async def flash(
-        self, team: str | None = None, colors_reported: list[str] | None = None
-    ) -> str:
-        """Play the effect, put the lights back, and say what was used."""
-        async with self._flash_lock:
-            snapshot = self._capture(self._bulbs())
-            saved = snapshot.states
-            if not saved:
-                return "Aucune lumière disponible."
-            if team is None:
-                known = self.team in TEAMS
-                team = self.team if known else (self.teams or DEFAULT_TEAMS)[0]
-                colors_reported = self.colors
-            effect = build(team, self.effect, colors_reported or [])
-            scenes = list(snapshot.codes)
-            colors = [light for light in saved if light not in scenes]
-            try:
-                await self._play(effect, snapshot.codes, colors)
-            finally:
-                # Shielded so a reload in the middle never leaves bulbs flashing.
-                await asyncio.shield(
-                    self.hass.async_create_task(self._restore(snapshot, scenes))
-                )
-            message = f"{team} : {len(saved)} ampoule(s)."
-            if any(self._can_fade(light) for light in colors):
-                message += " Tuya Local se prépare encore, réessaie dans une minute."
-            return message
-
-    async def _play(
-        self, effect: Effect, scenes: dict[str, str], colors: list[str]
-    ) -> None:
-        end = time.monotonic() + FLASH_SECONDS
-        # Side by side, so that one brand never waits for the other.
-        await asyncio.gather(
-            self._play_scenes(effect, scenes), self._strobe(effect, colors, end)
-        )
-        await asyncio.sleep(max(0, end - time.monotonic()))
-
-    async def _play_scenes(self, effect: Effect, scenes: dict[str, str]) -> None:
-        if scenes:
-            texts = {ATTR_ENTITY_ID: list(scenes.values()), "value": effect.code}
-            await self._call("text", "set_value", texts)
-            lights = {ATTR_ENTITY_ID: list(scenes), "effect": SCENE}
-            await self._call("light", "turn_on", lights)
-
-    async def _strobe(self, effect: Effect, colors: list[str], end: float) -> None:
-        if not colors:
-            return
-        steps = [
-            step
-            for color in effect.colors
-            for step in ([color, (0, 0, 0)] if effect.blackout else [color])
-        ]
-        first = {"rgb_color": list(effect.colors[0]), "brightness_pct": 100}
-        await self._call("light", "turn_on", {ATTR_ENTITY_ID: colors, **first})
-        while time.monotonic() < end:
-            for step in steps:
-                data = {ATTR_ENTITY_ID: colors, "rgb_color": list(step)}
-                # Command and wait start together to keep an even rhythm.
-                await asyncio.gather(
-                    self._call("light", "turn_on", data), asyncio.sleep(effect.step)
-                )
-
-    def _capture(self, lights: list[str]) -> Saved:
-        """Note how the available lights are."""
-        saved = Saved()
-        for light in lights:
-            state = self.hass.states.get(light)
-            if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                continue
-            saved.states[light] = state
-            if SCENE not in (state.attributes.get("effect_list") or []):
-                continue
-            entry = self._scene_code_entity(light)
-            text = self.hass.states.get(entry.entity_id) if entry else None
-            if text and text.state != STATE_UNAVAILABLE:
-                saved.codes[light] = entry.entity_id
-                saved.before[light] = text.state
-        return saved
-
-    async def _restore(self, saved: Saved, scenes: list[str]) -> None:
-        """Put lights back; scenes are those that may be playing one now."""
-        replay = [
-            light
-            for light, state in saved.states.items()
-            if state.state == STATE_ON and state.attributes.get("effect") == SCENE
-        ]
-        scenes = list(dict.fromkeys([*scenes, *replay]))
-        for light in scenes:
-            old = saved.before.get(light)
-            if light in replay and old not in (
-                None,
-                "",
-                STATE_UNKNOWN,
-                STATE_UNAVAILABLE,
-            ):
-                # It was playing its own scene: give that recipe back.
-                await self._call(
-                    "text",
-                    "set_value",
-                    {ATTR_ENTITY_ID: saved.codes[light], "value": old},
-                )
-        if scenes:
-            # Leaving the scene through off forces the old state to be sent.
-            await self._call("light", "turn_off", {ATTR_ENTITY_ID: scenes})
-            await asyncio.sleep(1)
-        if replay:
-            # Only the effect: a colour sent along would end the scene.
-            await self._call(
-                "light", "turn_on", {ATTR_ENTITY_ID: replay, "effect": SCENE}
-            )
-        steady = [state for light, state in saved.states.items() if light not in replay]
-        try:
-            async with asyncio.timeout(CALL_TIMEOUT):
-                await async_reproduce_state(self.hass, steady)
-        except Exception as err:  # noqa: BLE001 - as in _call
-            _LOGGER.warning("Lights not fully restored: %r", err)
-
-    # Ambience
-
-    @callback
-    def refresh_ambience(self) -> None:
-        """Apply a choice just made."""
-        self._spawn(self._sync_ambience(), "ambience")
-
-    @callback
-    def _follow_ambience(self, *, ended: bool) -> None:
-        """Keep up with the game after a reading."""
-        if ended:
-            # Lights going back early would give the ending away.
-            self._ending = self._spawn(self._after_game(), "ending")
-        elif (self._ending is None or self._ending.done()) and (
-            self.ambience != AMBIENCE_NONE or self._ambient
-        ):
-            self._spawn(self._sync_ambience(), "ambience")
+        self._plays_ok = bool(plays)
+        return plays
 
     async def _after_game(self) -> None:
         """Once the TV shows the end, put everything away."""
         await asyncio.sleep(self.delay + 2)
-        await self._sync_ambience()
-        if self.config.get(CONF_STOP_AFTER, True) and not self._live:
-            self._ending = None  # choosing cancels it, and this is it
-            self.choose(NO_TEAM)
+        if self.game and self.game.state == "post":
+            self._ending = None  # letting go of the game cancels it, and this is it
+            self._follow(None)
+        else:
+            self._ending = None
+
+    # Goals and penalties
+
+    @callback
+    def _hear_plays(self, plays: list[espn.Play] | None) -> None:
+        if plays is None or self.game is None:
+            return
+        now = dt_util.utcnow()
+        first, self._first_plays = self._first_plays, False
+        clock_before, score_before = None, None
+        for play in plays:
+            fresh = play.id not in self._known
+            self._known.add(play.id)
+            at = play.at or now - timedelta(seconds=self.lag or DEFAULT_LAG)
+            if fresh and not first and play.at:
+                took = (now - play.at).total_seconds()
+                if 0 <= took < 300:
+                    self._lags.append(took)
+                if play.clock != clock_before and took < 120:
+                    self._offer_mark(play)
+            clock_before = play.clock
+            scorer = self._scorer(play, score_before)
+            score_before = play.score
+            # Joining midway: only what the TV has yet to show is news.
+            if first and at + timedelta(seconds=self.delay) <= now:
+                if scorer:
+                    self._known.add(f"goal {play.id}")
+                if play.penalty:
+                    self._known.add(f"penalty {play.id}")
+                continue
+            if scorer and f"goal {play.id}" not in self._known:
+                self._known.add(f"goal {play.id}")
+                self._goal_play(play, scorer, at, now)
+            # An amended play can turn into a penalty later on.
+            if play.penalty and f"penalty {play.id}" not in self._known:
+                self._known.add(f"penalty {play.id}")
+                self._penalty(at)
+
+    @callback
+    def _hear_board(self, old: espn.Game, new: espn.Game) -> None:
+        # After sleeping through part of a game, old goals are no news.
+        now = dt_util.utcnow()
+        stale = now - self._read_at > STALE
+        self._read_at = now
+        guess = now - timedelta(seconds=self.lag or DEFAULT_LAG)
+        if new.state == "in" and (old.period, old.clock) != (new.period, new.clock):
+            self._board_clock = (guess, new.clock, now)
+        for before, after in zip(old.teams, new.teams, strict=True):
+            if before.score is None or after.score is None or old.state == "post":
+                continue
+            best = self._best.get(after.id, 0)
+            if not stale and self._scored(before.score, after.score, best):
+                known = self._same_goal(after.id, after.score, now, on_board=False)
+                if known:
+                    known.on_board = True
+                else:
+                    goal = Goal(after.id, after.score, now, guess, False, True)
+                    self._announce(goal)
+            self._best[after.id] = max(best, after.score)
+        key = f"penalty {new.penalty_id}"
+        if not self._plays_ok and new.penalty_id and key not in self._known:
+            self._known.add(key)
+            if old.penalty_id != new.penalty_id and not stale:
+                self._penalty(guess)
+
+    def _least(self) -> int:
+        """Return how many points at once call for a flash."""
+        if self.game.sport == "hockey":
+            return 1
+        return 3 if self.config.get(CONF_FIELD_GOALS) else 6
+
+    def _scored(self, before: int, after: int, best: int) -> bool:
+        if after - before < self._least():
+            return False
+        # A feed hiccup (3, 0, 3) is not a goal; one scored again after a
+        # refused goal (3, 2, 3) is.
+        return after > best or before >= best - (
+            1 if self.game.sport == "hockey" else 8
+        )
+
+    def _same_goal(
+        self, team: str, score: int, now: datetime, *, on_board: bool
+    ) -> Goal | None:
+        """Find a goal known from the other source and not yet matched."""
+        gap = 0 if self.game.sport == "hockey" else 2  # the extra point
+        for goal in reversed(self._goals):
+            if (
+                goal.team == team
+                and abs(goal.score - score) <= gap
+                and now - goal.seen < SAME_GOAL
+                and (not goal.exact if on_board else not goal.on_board)
+            ):
+                return goal
+        return None
+
+    def _scorer(self, play: espn.Play, before: dict | None) -> str | None:
+        """Tell which side a play gave points to: home, away or none."""
+        if not play.points:
+            return None
+        for where in ("home", "away"):
+            # The score tells it best: a team can score on the other's play.
+            if before and (play.score[where] or 0) > (before[where] or 0):
+                return where
+        if play.team_id == self.game.home.id:
+            return "home"
+        return "away" if play.team_id == self.game.away.id else None
+
+    @callback
+    def _goal_play(
+        self, play: espn.Play, where: str, at: datetime, now: datetime
+    ) -> None:
+        if play.points < self._least():
+            return
+        team = getattr(self.game, where)
+        score = play.score[where] or 0
+        if goal := self._same_goal(team.id, score, now, on_board=True):
+            goal.at, goal.exact = at, True  # its waiting task sees the change
+        else:
+            self._announce(Goal(team.id, score, now, at, True))
+
+    @callback
+    def _announce(self, goal: Goal) -> None:
+        self._goals.append(goal)
+        self._event(self._light_goal(goal), "goal")
+
+    @callback
+    def _event(self, coro, name: str) -> None:
+        task = self._spawn(coro, name)
+        self._events.add(task)
+        task.add_done_callback(self._events.discard)
+
+    async def _until_on_tv(self, moment: Callable[[], datetime]) -> float:
+        """Wait for the TV to get there; return how late we are.
+
+        The moment and the delay may both be corrected while waiting.
+        """
+        while True:
+            due = moment() + timedelta(seconds=self.delay)
+            left = (due - dt_util.utcnow()).total_seconds()
+            if left <= 0:
+                break
+            await asyncio.sleep(min(left, 1))
+        # From here on, choosing another game must not cut the light short.
+        if task := asyncio.current_task():
+            self._events.discard(task)
+        return -left
+
+    async def _light_goal(self, goal: Goal) -> None:
+        late = await self._until_on_tv(lambda: goal.at)
+        if self.game is None or late > LATE_GOAL:
+            return
+        mine = self._mine
+        if mine and mine.id != goal.team and not self.opponent_goals:
+            return
+        for team in self.game.teams:
+            if team.id == goal.team:
+                await self._flash(team)
+
+    async def _flash(self, team: espn.Team) -> str:
+        effect = build(team.name, self.effect, team.colors)
+        return await self.lights.flash(team.short, effect)
+
+    @callback
+    def _penalty(self, at: datetime) -> None:
+        # Several penalties on one whistle are one light.
+        if any(abs(at - other) < SAME_PENALTY for other in self._penalties):
+            return
+        self._penalties.append(at)
+        self._event(self._light_penalty(at), "penalty")
+
+    async def _light_penalty(self, at: datetime) -> None:
+        late = await self._until_on_tv(lambda: at)
+        if self.game and self.penalty_light and late <= LATE_PENALTY:
+            await self.lights.alert(PENALTY_SECONDS[self.game.sport])
+
+    # Ambience
+
+    def _sides(self) -> list[tuple[str, list]]:
+        """Return the teams whose colours to show, with their palettes."""
+        if self.game is None:
+            name = DEFAULT_TEAMS[0]
+            return [(name, ambience(name, []))]
+        mine = self._mine
+        teams = list(self.game.teams)
+        if mine:
+            teams.sort(key=lambda team: team.id != mine.id)
+            if self.ambience != AMBIENCE_BOTH:
+                teams = teams[:1]
+        return [(team.name, ambience(team.name, team.colors)) for team in teams]
+
+    @callback
+    def refresh_ambience(self) -> None:
+        """Bring the lights in line with the choices."""
+        self._spawn(self._sync_ambience(), "ambience")
 
     async def _sync_ambience(self) -> None:
-        async with self._flash_lock:
-            if not self._started:
-                return
-            if self._previewing:
-                await self._paint()  # follow a setting changed during the test
-                return
-            if self.ambience != AMBIENCE_NONE:
-                if self.team in TEAMS and not self._looked:
-                    return  # not known yet whether a game is on
-                if self._live:
-                    await self._paint()
-                    return
-            await self._end_ambience()
-
-    def _ambience_scheme(self) -> tuple:
-        known = self.team in TEAMS
-        team = self.team if known else (self.teams or DEFAULT_TEAMS)[0]
-        sides = [(team, ambience(team, self.colors))]
-        if self.ambience == AMBIENCE_BOTH and self.opponent:
-            reported = self.game.opponent.colors
-            sides.append((self.opponent, ambience(self.opponent, reported)))
-        return sides, self.fade_speed
-
-    def _ambience_sides(self, bulbs: list[str], fading: set[str]) -> dict:
-        """Give each bulb its side and its rank among that side's like bulbs."""
-        chosen = set(self._expand(self.config.get(CONF_OPPONENT_LIGHTS) or []))
-        both = len(self._scheme[0]) == 2
-        result: dict[str, tuple[int, int]] = {}
-        ranks: dict[tuple[bool, int], int] = {}
-        # Bulbs that fade first, so both teams show with one of each kind.
-        for i, light in enumerate(sorted(bulbs, key=lambda b: b not in fading)):
-            side = 0
-            if both:
-                side = int(light in chosen) if chosen else i % 2
-            kind = (light in fading, side)
-            result[light] = (side, ranks.get(kind, 0))
-            ranks[kind] = result[light][1] + 1
-        return result
-
-    async def _paint(self) -> None:
-        """Colour the bulbs once each, so a change made by hand is kept."""
-        scheme = self._ambience_scheme()
-        if scheme != self._scheme:
-            self._scheme = scheme
-            self._painted.clear()
-        bulbs = self._bulbs()
-        now = self._capture([light for light in bulbs if light not in self._painted])
-        if not now.states:
+        if not self._started:
             return
-        if self._ambient is None:
-            self._ambient = Saved()
-        fresh = [light for light in now.states if light not in self._ambient.states]
-        for light in fresh:
-            self._ambient.states[light] = now.states[light]
-            if light in now.codes:
-                self._ambient.codes[light] = now.codes[light]
-                self._ambient.before[light] = now.before[light]
-        if fresh:
-            await self._store.async_save(
-                {
-                    "states": [s.as_dict() for s in self._ambient.states.values()],
-                    "codes": self._ambient.codes,
-                    "before": self._ambient.before,
-                }
-            )
-        self._painted.update(now.states)
-        # Bulbs with their own scene engine fade; the others hold one colour.
-        fading = {light for light in bulbs if self._can_fade(light)}
-        ranks = self._ambience_sides(bulbs, fading)
-        sides, speed = scheme
-        leaving = [
-            light
-            for light, state in now.states.items()
-            if light not in now.codes and state.attributes.get("effect") == SCENE
-        ]
-        if leaving:
-            # Tuya Local only leaves a scene for a colour by way of off.
-            await self._call("light", "turn_off", {ATTR_ENTITY_ID: leaving})
-            await asyncio.sleep(1)
-        calls = []
-        for light, state in now.states.items():
-            side, rank = ranks[light]
-            team, palette = sides[side]
-            if light in now.codes and len(palette) > 1:
-                was = self._ambient.states[light]
-                level = round((was.attributes.get("brightness") or 128) / 255 * 1000)
-                code = fade(palette, speed, level)
-                calls.append(self._play_scene(light, now.codes[light], code))
-                continue
-            colors = dominants(team, palette)
-            data = {
-                ATTR_ENTITY_ID: light,
-                "rgb_color": list(colors[rank % len(colors)]),
-            }
-            if state.state != STATE_ON:
-                data["brightness_pct"] = AMBIENCE_BRIGHTNESS
-            calls.append(self._call("light", "turn_on", data))
-        await asyncio.gather(*calls)
-
-    def _can_fade(self, light: str) -> bool:
-        state = self.hass.states.get(light)
-        if state and SCENE in (state.attributes.get("effect_list") or []):
-            return True
-        return self._scene_code_entity(light) is not None
-
-    async def _play_scene(self, light: str, text: str, code: str) -> None:
-        await self._call("text", "set_value", {ATTR_ENTITY_ID: text, "value": code})
-        await self._call("light", "turn_on", {ATTR_ENTITY_ID: light, "effect": SCENE})
-
-    async def _end_ambience(self) -> None:
-        """Put the bulbs back as they were before the ambience."""
-        self._painted.clear()
-        self._scheme = None
-        if self._ambient is None:
-            return
-        playing = []
-        for light in list(self._ambient.states):
-            state = self.hass.states.get(light)
-            if state and state.state == STATE_OFF:
-                del self._ambient.states[light]  # turned off by hand: leave it so
-            elif state and state.attributes.get("effect") == SCENE:
-                playing.append(light)
-        if self._ambient.states:
-            await self._restore(self._ambient, playing)
-        self._ambient = None
-        await self._store.async_remove()
+        previewing = self._preview is not None and not self._preview.done()
+        if previewing or (self.ambience != AMBIENCE_NONE and self.game):
+            await self.lights.paint(self._sides(), self.fade_speed)
+        elif self.ambience == AMBIENCE_NONE or not self._resume:
+            await self.lights.end()
 
     # Buttons
 
     async def test_goal(self) -> None:
         """Flash now, over the ambience if it is on, and report on the phone."""
-        await self.notify("Test but", await self.flash())
+        if self.game:
+            message = await self._flash(self._mine or self.game.home)
+        else:
+            name = DEFAULT_TEAMS[0]
+            message = await self.lights.flash(name, build(name, self.effect, []))
+        await self.notify("Test but", message)
+
+    async def test_penalty(self) -> None:
+        """Show the penalty light now."""
+        sport = self.game.sport if self.game else "football"
+        await self.lights.alert(PENALTY_SECONDS[sport])
 
     async def test_ambience(self) -> None:
         """Show the ambience for a while, or stop showing it."""
         if self._preview and not self._preview.done():
             self._preview.cancel()
-            return
-        if self._live and self.ambience != AMBIENCE_NONE:
-            await self.notify("Test ambiance", "Elle est déjà allumée pour le match.")
-            return
-        self._preview = self._spawn(self._show_ambience(), "preview")
+        elif self.game and self.ambience != AMBIENCE_NONE:
+            await self.notify("Test ambiance", "Elle est déjà allumée.")
+        else:
+            self._preview = self._spawn(self._show_ambience(), "preview")
 
     async def _show_ambience(self) -> None:
-        self._previewing = True
         try:
-            async with self._flash_lock:
-                await self._paint()
-            message = f"{PREVIEW_SECONDS} secondes. Pèse encore pour arrêter."
-            if not self._painted:
-                message = "Aucune lumière disponible."
-            elif self.ambience == AMBIENCE_BOTH and not self.opponent:
-                message += " Pas d'adversaire connu, donc juste ton équipe."
+            shown = await self.lights.paint(self._sides(), self.fade_speed)
+            message = "Aucune lumière disponible."
+            if shown:
+                message = f"{PREVIEW_SECONDS} secondes. Pèse encore pour arrêter."
             await self.notify("Test ambiance", message)
             await asyncio.sleep(PREVIEW_SECONDS)
         finally:
-            self._previewing = False
-            async with self._flash_lock:
-                if not self._live or self.ambience == AMBIENCE_NONE:
-                    await self._end_ambience()
+            self._preview = None
+            await self._sync_ambience()
+
+    @callback
+    def shift(self, seconds: int) -> None:
+        """Move the lights a little later or sooner."""
+        self.delay = min(MAX_DELAY, max(0, self.delay + seconds))
+        self._changed()
+
+    # Calibration
+
+    @callback
+    def _offer_mark(self, play: espn.Play) -> None:
+        """Use a play as calibration mark if the TV clock tells it apart."""
+        if self._mark is None or self._mark.done() or not play.clock:
+            return
+        kind = play.kind.lower()
+        if any(
+            word in kind for word in ("face", "period", "timeout", "end", "warning")
+        ):
+            return
+        if self.game.sport == "football":
+            where = f"quand le jeu part à {play.clock} (quart {play.period})"
+        else:
+            if (play.period or 9) > 3:
+                return
+            # ESPN counts hockey clocks up, TV counts them down.
+            minutes, _, seconds = play.clock.partition(":")
+            left = 1200 - int(minutes) * 60 - int(seconds)
+            clock = f"{left // 60}:{left % 60:02}"
+            where = f"quand ta télé affiche {clock} (période {play.period})"
+        self._mark.set_result((play.at, where))
 
     async def calibrate(self) -> None:
         """Start measuring the TV delay, or finish on the second press."""
@@ -709,41 +674,61 @@ class SportLights:
             return
         if self.game is None or self.game.state != "in":
             await self.notify(
-                "Calibration", "Choisis ton équipe et attends que le match commence."
+                "Calibration", "Choisis ton match et attends qu'il commence."
             )
             return
         self._pressed.clear()
-        self._clock_moved.clear()
         self._calibration = self._spawn(self._measure(), "calibration")
 
     async def _measure(self) -> None:
+        self._mark = self.hass.loop.create_future()
+        self._board_clock = None
         try:
             async with asyncio.timeout(CALIBRATION_TIMEOUT):
-                await self._clock_moved.wait()
-            started = time.monotonic()
+                at, where = await self._next_mark()
             self._pressed.clear()  # an impatient second press does not count
-            game = self.game
-            if game is None:
-                return
-            await self.notify(
-                "Calibration",
-                f"Pèse encore sur Calibrer quand ta télé affiche {game.clock}"
-                f" (période ou quart {game.period}).",
-            )
+            await self.notify("Calibration", f"Pèse encore sur Calibrer {where}.")
             async with asyncio.timeout(CALIBRATION_TIMEOUT):
                 await self._pressed.wait()
         except TimeoutError:
-            await self.notify("Calibration", "Annulée, le délai n'a pas changé.")
+            await self.notify(
+                "Calibration",
+                "Annulée, le délai n'a pas changé. Si ta télé avait déjà passé"
+                " ce moment-là, réessaie.",
+            )
             return
-        measured = round(time.monotonic() - started) + CALIBRATION_MARGIN
-        self.delay = min(MAX_DELAY, measured)
-        self._changed()
-        await self.notify("Calibration", f"Délai réglé à {self.delay} secondes.")
+        finally:
+            self._mark = None
+        # One second more: better just after the TV than just before.
+        self.delay = round((dt_util.utcnow() - at).total_seconds()) + 1
+        self.shift(0)
+        message = f"Délai réglé à {self.delay} secondes."
+        if self.lag is not None and self.lag > self.delay:
+            message += (
+                f" ESPN prend environ {self.lag} s, donc les lumières"
+                " vont arriver un peu en retard."
+            )
+        await self.notify("Calibration", message)
+
+    async def _next_mark(self) -> tuple[datetime, str]:
+        """Return the next play to look for on TV, or else a clock reading."""
+        try:
+            async with asyncio.timeout(CLOCK_FALLBACK):
+                return await asyncio.shield(self._mark)
+        except TimeoutError:
+            pass
+        since = dt_util.utcnow()
+        while not (self._board_clock and self._board_clock[2] > since):
+            if self._mark.done():
+                return self._mark.result()
+            await asyncio.sleep(0.5)
+        at, clock, _ = self._board_clock
+        return at, f"quand ta télé affiche {clock}"
 
     async def notify(self, title: str, message: str) -> None:
         """Send a phone notification, if a phone was chosen."""
         if phone := self.config.get(CONF_PHONE):
-            await self._call(
+            await self.lights.call(
                 "notify",
                 "send_message",
                 {ATTR_ENTITY_ID: phone, "title": title, "message": message},

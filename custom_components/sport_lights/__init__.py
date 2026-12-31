@@ -3,8 +3,10 @@
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.start import async_at_started
 
+from .const import DOMAIN
 from .manager import SportLights
 
 PLATFORMS = [
@@ -21,11 +23,22 @@ type SportLightsEntry = ConfigEntry[SportLights]
 async def async_setup_entry(hass: HomeAssistant, entry: SportLightsEntry) -> bool:
     """Set up from the form."""
     manager = entry.runtime_data = SportLights(hass, entry)
-    await manager.load()
+    await manager.lights.load()
+    _forget_old_entities(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(async_at_started(hass, manager.start))
     entry.async_on_unload(entry.add_update_listener(_reload))
     return True
+
+
+def _forget_old_entities(hass: HomeAssistant, entry: SportLightsEntry) -> None:
+    """Drop what version 2 replaced: the team list and the delay, now real time."""
+    registry = er.async_get(hass)
+    for domain, key in (("select", "team"), ("number", "delay")):
+        if old := registry.async_get_entity_id(
+            domain, DOMAIN, f"{entry.entry_id}_{key}"
+        ):
+            registry.async_remove(old)
 
 
 async def _reload(hass: HomeAssistant, entry: SportLightsEntry) -> None:

@@ -3,27 +3,22 @@
     "step": {
       "user": {
         "title": "Sport Lights",
-        "description": "Tes lumières flashent quand ton équipe marque.",
+        "description": "Choisis tes lumières. Les matchs du jour apparaissent ensuite tout seuls.",
         "data": {
           "lights": "Lumières",
           "phone": "Téléphone à aviser",
-          "teams": "Tes équipes",
           "field_goals": "Flasher aussi pour les placements au football",
-          "opponent_lights": "Lampes de l'adversaire (ambiance)",
-          "stop_after": "Remettre « J'écoute » à « Aucun » après le match"
+          "opponent_lights": "Lampes de l'adversaire (ambiance)"
         },
         "data_description": {
           "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
           "phone": "Sert à la calibration et aux tests.",
-          "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard.",
-          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux.",
-          "stop_after": "Évite que les lumières s'allument toutes seules au prochain match. Décoche pour suivre ton équipe en tout temps."
+          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux."
         }
       }
     },
     "error": {
-      "no_light": "Choisis au moins une lumière.",
-      "no_team": "Choisis au moins une équipe."
+      "no_light": "Choisis au moins une lumière."
     },
     "abort": {
       "single_instance_allowed": "Sport Lights est déjà installé."
@@ -33,33 +28,31 @@
     "step": {
       "init": {
         "title": "Sport Lights",
-        "description": "Tes lumières flashent quand ton équipe marque.",
+        "description": "Choisis tes lumières. Les matchs du jour apparaissent ensuite tout seuls.",
         "data": {
           "lights": "Lumières",
           "phone": "Téléphone à aviser",
-          "teams": "Tes équipes",
           "field_goals": "Flasher aussi pour les placements au football",
-          "opponent_lights": "Lampes de l'adversaire (ambiance)",
-          "stop_after": "Remettre « J'écoute » à « Aucun » après le match"
+          "opponent_lights": "Lampes de l'adversaire (ambiance)"
         },
         "data_description": {
           "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
           "phone": "Sert à la calibration et aux tests.",
-          "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard.",
-          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux.",
-          "stop_after": "Évite que les lumières s'allument toutes seules au prochain match. Décoche pour suivre ton équipe en tout temps."
+          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux."
         }
       }
     },
     "error": {
-      "no_light": "Choisis au moins une lumière.",
-      "no_team": "Choisis au moins une équipe."
+      "no_light": "Choisis au moins une lumière."
     }
   },
   "entity": {
     "select": {
-      "team": {
-        "name": "J'écoute"
+      "watching": {
+        "name": "Match"
+      },
+      "side": {
+        "name": "Je prends pour"
       },
       "effect": {
         "name": "Effet"
@@ -69,7 +62,7 @@
       }
     },
     "number": {
-      "delay": {
+      "tv_delay": {
         "name": "Délai télé"
       },
       "fade_speed": {
@@ -80,8 +73,17 @@
       "calibrate": {
         "name": "Calibrer"
       },
+      "sooner": {
+        "name": "Délai −5 s"
+      },
+      "later": {
+        "name": "Délai +5 s"
+      },
       "test": {
         "name": "Test but"
+      },
+      "test_penalty": {
+        "name": "Test punition"
       },
       "test_ambience": {
         "name": "Test ambiance"
@@ -89,17 +91,18 @@
     },
     "sensor": {
       "game": {
-        "name": "Match"
+        "name": "État du match"
+      },
+      "lag": {
+        "name": "Retard d'ESPN"
       }
     },
     "switch": {
       "opponent": {
-        "name": "Effets pour l'adversaire",
-        "state_attributes": {
-          "opponent": {
-            "name": "Adversaire"
-          }
-        }
+        "name": "Effets pour l'adversaire"
+      },
+      "penalties": {
+        "name": "Jaune aux punitions"
       }
     }
   }

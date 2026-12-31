@@ -5,11 +5,11 @@ DOMAIN = "sport_lights"
 CONF_LIGHTS = "lights"
 CONF_PHONE = "phone"
 CONF_OPPONENT_LIGHTS = "opponent_lights"
-CONF_TEAMS = "teams"
 CONF_FIELD_GOALS = "field_goals"
-CONF_STOP_AFTER = "stop_after"
 
-NO_TEAM = "Aucun"
+NO_GAME = "Aucun"
+NEUTRAL = "Neutre"
+# Picked by themselves when they play.
 DEFAULT_TEAMS = ["Canadiens", "Bengals"]
 
 EFFECT_TEAM = "Équipe"
@@ -26,9 +26,9 @@ AMBIENCES = [AMBIENCE_NONE, AMBIENCE_OWN, AMBIENCE_BOTH]
 DEFAULT_FADE_SPEED = 10
 
 FLASH_SECONDS = 10
-DEFAULT_DELAY = 45
-MAX_DELAY = 180
-CALIBRATION_MARGIN = 10
+PENALTY_SECONDS = {"football": 8, "hockey": 15}
+DEFAULT_DELAY = 60  # seconds the TV is behind the arena
+MAX_DELAY = 300
 
 # name shown -> ESPN abbreviation
 NHL = {
@@ -100,9 +100,10 @@ NFL = {
     "Vikings": "MIN",
 }
 
-# name -> (sport path, league path, abbreviation)
-TEAMS = {name: ("hockey", "nhl", abbr) for name, abbr in NHL.items()} | {
-    name: ("football", "nfl", abbr) for name, abbr in NFL.items()
+SPORTS = {"nfl": "football", "nhl": "hockey"}
+# (league, abbreviation) -> name
+TEAMS = {("nhl", abbr): name for name, abbr in NHL.items()} | {
+    ("nfl", abbr): name for name, abbr in NFL.items()
 }
 
 # Other spellings ESPN uses for a team, even between two of its own pages.

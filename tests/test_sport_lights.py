@@ -4,7 +4,6 @@ python -m pytest tests
 """
 
 import asyncio
-import copy
 import pathlib
 import sys
 from contextlib import asynccontextmanager
@@ -29,40 +28,66 @@ from homeassistant.helpers import label_registry as lr
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
-from custom_components.sport_lights import effects, espn, manager
+from custom_components.sport_lights import effects, espn, lights, manager
 from custom_components.sport_lights.const import DOMAIN, EFFECTS, NFL, NHL, TEAMS
 
 
+IDS = {}
+
+
+def tid(abbr):
+    return IDS.setdefault(abbr, str(len(IDS) + 1))
+
+
 def event(
-    abbr,
-    score="0",
+    away="BOS",
+    home="MTL",
+    score=("0", "0"),
     state="in",
     eid="1",
     clock="20:00",
-    hours=0,
-    color="0033a0",
-    other=("XXX", "9", "00ff00"),
+    minutes=-30,
+    last=None,
 ):
-    """Build one scoreboard event."""
-    start = dt_util.utcnow() + timedelta(hours=hours)
+    """Build one board event; the score is (away, home)."""
+    start = dt_util.utcnow().replace(microsecond=0) + timedelta(minutes=minutes)
     status = {"displayClock": clock, "period": 1, "type": {"state": state}}
-    return {
-        "id": eid,
-        "date": start.strftime("%Y-%m-%dT%H:%MZ"),
-        "status": status,
-        "competitions": [
-            {
-                "status": status,
-                "competitors": [
-                    {"score": score, "team": {"abbreviation": abbr, "color": color}},
-                    {
-                        "score": other[1],
-                        "team": {"abbreviation": other[0], "color": other[2]},
-                    },
-                ],
-            }
-        ],
+    sides = [
+        {
+            "homeAway": where,
+            "score": points,
+            "team": {"id": tid(abbr), "abbreviation": abbr, "color": "123456"},
+        }
+        for where, abbr, points in (("home", home, score[1]), ("away", away, score[0]))
+    ]
+    competition = {"status": status, "competitors": sides}
+    if last:
+        competition["situation"] = {"lastPlay": last}
+    return {"id": eid, "date": start.isoformat(), "competitions": [competition]}
+
+
+def play(
+    pid, kind="Shot", ago=0, clock="5:00", team=None, points=0, score=(0, 0), **more
+):
+    """Build one line of the play-by-play that happened ago seconds before."""
+    at = dt_util.utcnow() - timedelta(seconds=ago)
+    data = {
+        "id": str(pid),
+        "type": {"text": kind},
+        "text": kind,
+        "period": {"number": 1},
+        "clock": {"displayValue": clock},
+        "wallclock": at.isoformat(),
+        "scoringPlay": bool(points),
+        "scoreValue": points,
+        "awayScore": score[0],
+        "homeScore": score[1],
+        "isPenalty": False,
+        **more,
     }
+    if team:
+        data["team"] = {"$ref": f"http://x/v2/seasons/2027/teams/{tid(team)}?lang=en"}
+    return data
 
 
 class World:
@@ -70,29 +95,42 @@ class World:
 
     def __init__(self, hass):
         self.hass = hass
-        self.events = []
-        self.next = None
-        self.broken = False
+        self.nhl = []
+        self.nfl = []
         self.single = None
+        self.plays = None  # None: the play-by-play cannot be had
+        self.broken = False
         self.requests = 0
         self.calls = []
         self.messages = []
 
     async def http(self, request):
         self.requests += 1
+        path = request.path
         if self.broken:
             return web.Response(status=500)
-        if request.path.endswith("/scoreboard"):
-            return web.json_response({"events": self.events})
-        if "/scoreboard/" in request.path:
-            if self.single is None:
+        if path.startswith("/core/"):
+            if self.plays is None:
                 return web.Response(status=404)
-            return web.json_response(self.single)
-        abbr = request.path.rsplit("/", 1)[1].upper()
-        nxt = [self.next] if self.next else []
-        return web.json_response(
-            {"team": {"abbreviation": abbr, "color": "ff0000", "nextEvent": nxt}}
-        )
+            size, page = int(request.query["limit"]), int(request.query["page"])
+            return web.json_response(
+                {
+                    "pageCount": max(1, -(-len(self.plays) // size)),
+                    "items": self.plays[(page - 1) * size : page * size],
+                }
+            )
+        league = "nhl" if "/hockey/nhl/" in path else "nfl"
+        if path.endswith("/scoreboard"):
+            day = request.query["dates"]
+            events = [
+                e
+                for e in getattr(self, league)
+                if all(g.day == day for g in espn.parse_games(league, [e]))
+            ]
+            return web.json_response({"events": events})
+        if self.single is None:
+            return web.Response(status=404)
+        return web.json_response(self.single)
 
     async def service(self, call):
         data = dict(call.data)
@@ -172,7 +210,11 @@ async def world(tmp_path, monkeypatch, restore=None, setup=None, **answers):
 
             extra = NumberExtraStoredData(180, 0, 1, "s", float(value))
         restore_state.async_get(hass).last_states_by_entity_id[eid] = (
-            restore_state.StoredState(State(eid, value), extra, dt_util.utcnow())
+            restore_state.StoredState(
+                State(eid, *value) if isinstance(value, tuple) else State(eid, value),
+                extra,
+                dt_util.utcnow(),
+            )
         )
 
     w = World(hass)
@@ -183,12 +225,15 @@ async def world(tmp_path, monkeypatch, restore=None, setup=None, **answers):
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
-    monkeypatch.setattr(espn, "BASE", f"http://127.0.0.1:{port}")
+    monkeypatch.setattr(espn, "BASE", f"http://127.0.0.1:{port}/site")
+    monkeypatch.setattr(espn, "CORE", f"http://127.0.0.1:{port}/core")
     session = ClientSession()
     monkeypatch.setattr(manager, "async_get_clientsession", lambda _: session)
     monkeypatch.setattr(manager, "LIVE_POLL", 0.05)
     monkeypatch.setattr(manager, "ERROR_POLL", 0.05)
-    monkeypatch.setattr(manager, "FLASH_SECONDS", 0.6)
+    monkeypatch.setattr(lights, "FLASH_SECONDS", 0.6)
+    monkeypatch.setattr(manager, "SOON_POLL", 0.05)
+    monkeypatch.setattr(manager, "PENALTY_SECONDS", {"football": 0.5, "hockey": 0.9})
 
     for domain in ("light", "text", "button", "number", "select", "switch"):
         assert await async_setup_component(hass, domain, {})
@@ -268,13 +313,12 @@ async def world(tmp_path, monkeypatch, restore=None, setup=None, **answers):
     form = await flows.async_init(DOMAIN, context={"source": "user"})
     assert form["type"] == "form", form
     refused = await flows.async_configure(
-        form["flow_id"], {"lights": [], "teams": [], "field_goals": False}
+        form["flow_id"], {"lights": [], "field_goals": False}
     )
-    assert refused["errors"] == {"lights": "no_light", "teams": "no_team"}
+    assert refused["errors"] == {"lights": "no_light"}
     data = {
         "lights": ["light.all", "light.noma", "light.dead"],
         "phone": "notify.iphone",
-        "teams": ["Canadiens", "Bengals", "Bruins"],
         "field_goals": False,
         **answers,
     }
@@ -306,114 +350,6 @@ def looks(w):
     }
 
 
-async def watch(w, team, score="0", eid="1"):
-    w.events = [event(TEAMS[team][2], score, eid=eid)]
-    await w.do("select", "select_option", "team", option=team)
-    await w.do("number", "set_value", "delay", value=0)
-    await w.until(lambda: w.manager.game and w.manager.game.state == "in")
-
-
-def test_goal_flashes_and_restores(tmp_path, monkeypatch):
-    async def scenario(w):
-        reg = er.async_get(w.hass)
-        assert reg.async_get("text.g1_scene").disabled_by is None
-        before = looks(w)
-        await watch(w, "Canadiens", "2")
-        await asyncio.sleep(0.3)
-        assert not w.scenes(), "the first score seen is not a goal"
-        assert w.state("sensor", "game") == "Match en cours contre XXX"
-        w.events = [event("MTL", "3")]
-        await w.until(w.scenes)
-        await w.until(lambda: not w.manager._flash_lock.locked())
-        assert w.scenes() == [effects.CANADIENS_CODE]
-        rgb = {tuple(d["rgb_color"]) for n, d in w.calls if "rgb_color" in d}
-        assert {(0, 0, 255), (255, 255, 255), (0, 0, 0)} <= rgb
-        assert not any("light.dead" in str(d["entity_id"]) for _, d in w.calls)
-        await asyncio.sleep(0.2)
-        assert looks(w) == before
-        # A refused goal is silent, the next real one flashes.
-        w.calls.clear()
-        w.events = [event("MTL", "2")]
-        await asyncio.sleep(0.3)
-        assert not w.scenes()
-        w.events = [event("MTL", "3")]
-        await w.until(w.scenes)
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_feed_hiccup_is_not_a_goal(tmp_path, monkeypatch):
-    async def scenario(w):
-        await watch(w, "Canadiens", "3")
-        for score in ("0", "3", None, "3"):
-            w.events = [event("MTL", score)]
-            await asyncio.sleep(0.25)
-        assert not w.scenes()
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_overtime_goal_that_ends_the_game(tmp_path, monkeypatch):
-    async def scenario(w):
-        await watch(w, "Canadiens", "2")
-        w.next = event("MTL", None, "pre", eid="2", hours=48)
-        w.events = [event("MTL", "3", "post")]
-        await w.until(w.scenes)
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_opponent_goals_only_when_asked(tmp_path, monkeypatch):
-    async def scenario(w):
-        def score(own, other, state="in"):
-            w.events = [event("MTL", own, state, other=("BOS", other, "ffb81c"))]
-
-        await watch(w, "Canadiens", "0")
-        score("0", "0")
-        w.events[0]["id"] = "5"
-        await w.until(lambda: w.manager.opponent == "Bruins")
-        assert w.state("sensor", "game") == "Match en cours contre Bruins"
-        assert w.state("switch", "opponent") == "off"
-        score("0", "0")
-        await asyncio.sleep(0.2)
-        score("0", "1")
-        await asyncio.sleep(0.3)
-        assert not w.scenes()
-
-        await w.do("switch", "turn_on", "opponent")
-        await asyncio.sleep(0.2)
-        assert not w.scenes(), "turning it on does not replay an old goal"
-        before = looks(w)
-        score("0", "2")
-        await w.until(w.scenes)
-        gold = effects.build("Bruins", "Équipe", []).code
-        assert w.scenes() == [gold]
-        await w.until(lambda: not w.manager._flash_lock.locked())
-        await asyncio.sleep(0.2)
-        assert looks(w) == before
-
-        score("1", "2")
-        await w.until(lambda: len(w.scenes()) == 2)
-        assert w.scenes()[1] == effects.CANADIENS_CODE
-
-        # Turned off while waiting for the TV: nothing plays.
-        await w.until(lambda: not w.manager._flash_lock.locked())
-        await w.do("number", "set_value", "delay", value=1)
-        score("1", "3")
-        await w.until(lambda: w.manager._goals)
-        await w.do("switch", "turn_off", "opponent")
-        await asyncio.sleep(1.3)
-        assert len(w.scenes()) == 2
-
-        # Their overtime winner ends the game and still counts.
-        await w.do("switch", "turn_on", "opponent")
-        await w.do("number", "set_value", "delay", value=0)
-        score("1", "4", "post")
-        await w.until(lambda: len(w.scenes()) == 3)
-
-    run(scenario, tmp_path, monkeypatch)
-
-
 def color(w, light):
     return w.hass.states.get(f"light.{light}").attributes["rgb_color"]
 
@@ -426,64 +362,490 @@ def fading(w, bulb):
     return w.hass.states.get(f"light.{bulb}").attributes["effect"] == "Scene"
 
 
-def test_ambience_during_the_game(tmp_path, monkeypatch):
+async def settled(w):
+    """Wait until nothing plays any more."""
+    await w.until(lambda: not w.manager.lights.lock.locked(), 6)
+    await asyncio.sleep(0.05)
+
+
+async def pick(w, *, delay=0, league="nhl", **kw):
+    """Put a game on the board and choose it as a person would."""
+    if not getattr(w, league):
+        setattr(w, league, [event(**kw)])
+    await w.manager._list_games()
+    label = w.manager._label(w.manager.games[0])
+    await w.do("number", "set_value", "tv_delay", value=delay)
+    await w.do("select", "select_option", "watching", option=label)
+    await asyncio.sleep(0.15)
+    return label
+
+
+CODE = effects.CANADIENS_CODE
+
+
+def test_choosing_a_game(tmp_path, monkeypatch):
     async def scenario(w):
-        # One bulb starts off, another in its own scene.
+        assert w.state("select", "watching") == "Aucun"
+        assert w.state("select", "side") == "Neutre"
+        w.nhl = [
+            event("TOR", "OTT", state="pre", eid="1", minutes=300),
+            event("MTL", "TB", state="pre", eid="2", minutes=200),
+            event("PIT", "NYR", state="post", eid="3", minutes=-200),
+            event("CHI", "STL", state="pre", eid="4", minutes=60 * 30),
+            {"id": "5", "competitions": []},
+        ]
+        w.nfl = [event("BAL", "CIN", eid="6"), event("NE", "DAL", eid="7")]
+        await w.manager._list_games()
+        options = w.hass.states.get(w.eid("select", "watching")).attributes["options"]
+        names = [option.split(",")[0] for option in options]
+        # On now first, then by time; not the finished one nor the day after.
+        assert names[0] == "Aucun" and names[3:] == [
+            "Canadiens @ Lightning",
+            "Maple Leafs @ Senators",
+        ]
+        assert set(names[1:3]) == {"Ravens @ Bengals", "Patriots @ Cowboys"}
+        side = w.eid("select", "side")
+        for option in options[1:]:
+            await w.do("select", "select_option", "watching", option=option)
+            state = w.hass.states.get(side)
+            away, home = option.split(",")[0].split(" @ ")
+            assert state.attributes["options"] == ["Neutre", away, home]
+            liked = {"Canadiens", "Bengals"} & {away, home}
+            assert state.state == (liked.pop() if liked else "Neutre")
+        await w.do("select", "select_option", "side", option="Senators")
+        assert w.manager._mine.name == "Senators"
+        assert w.state("sensor", "game").startswith("Commence à")
+        await w.do("select", "select_option", "watching", option="Aucun")
+        assert w.state("sensor", "game") == "Aucun match choisi"
+        await asyncio.sleep(0.2)
+        asked = w.requests
+        await asyncio.sleep(0.3)
+        assert w.requests == asked, "nothing is read when no game is chosen"
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_goal_from_the_board_alone(tmp_path, monkeypatch):
+    async def scenario(w):
+        assert er.async_get(w.hass).async_get("text.g1_scene").disabled_by is None
+        before = looks(w)
+        await pick(w, score=("0", "2"))
+        await asyncio.sleep(0.2)
+        assert not w.scenes(), "the score so far is not news"
+        assert w.state("sensor", "game") == "En cours"
+        w.nhl = [event(score=("0", "3"))]
+        await w.until(w.scenes)
+        await settled(w)
+        assert w.scenes() == [CODE]
+        rgb = {tuple(d["rgb_color"]) for n, d in w.calls if "rgb_color" in d}
+        assert {(0, 0, 255), (255, 255, 255), (0, 0, 0)} <= rgb
+        assert not any("light.dead" in str(d["entity_id"]) for _, d in w.calls)
+        assert looks(w) == before
+        # A refused goal and a feed hiccup are silent, the next real goal is not.
+        for score in ("2", "3", "0", "3", None, "3"):
+            if score == "3" and len(w.scenes()) == 1:
+                w.nhl = [event(score=("0", "3"))]
+                await w.until(lambda: len(w.scenes()) == 2)
+                await settled(w)
+                continue
+            w.nhl = [event(score=("0", score))]
+            await asyncio.sleep(0.2)
+        assert len(w.scenes()) == 2
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_real_time_keeps_the_light_with_the_tv(tmp_path, monkeypatch):
+    async def scenario(w):
+        w.plays = [play(1, ago=100)]
+        await pick(w, delay=5)
+        # It happened 3 s ago: 2 s left, however late the board is.
+        w.plays.append(play(2, "Goal", ago=3, team="MTL", points=1, score=(0, 1)))
+        began = asyncio.get_running_loop().time()
+        await asyncio.sleep(1)
+        w.nhl = [event(score=("0", "1"))]
+        await w.until(w.scenes)
+        assert 1.6 < asyncio.get_running_loop().time() - began < 2.6
+        await asyncio.sleep(1.5)
+        assert w.scenes() == [CODE], "one goal, one flash"
+        # The board first, then the play that says when.
+        w.nhl = [event(score=("0", "2"))]
+        await w.until(lambda: len(w.manager._goals) == 2)
+        w.plays.append(play(3, "Goal", ago=4.5, team="MTL", points=1, score=(0, 2)))
+        await w.until(lambda: len(w.scenes()) == 2, 2)
+        await asyncio.sleep(1)
+        assert len(w.manager._goals) == 2 and w.manager._goals[1].exact
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_delay_corrected_while_waiting(tmp_path, monkeypatch):
+    async def scenario(w):
+        w.plays = [play(1, ago=100)]
+        await pick(w, delay=60)
+        w.plays.append(play(2, "Goal", team="MTL", points=1, score=(0, 1)))
+        await w.until(lambda: w.manager._goals)
+        await w.do("button", "press", "later")
+        assert w.state("number", "tv_delay") == "65"
+        for _ in range(14):
+            await w.do("button", "press", "sooner")
+        assert w.state("number", "tv_delay") == "0"
+        await w.until(w.scenes)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_joining_midway(tmp_path, monkeypatch):
+    async def scenario(w):
+        # One goal already shown on TV, one the TV has yet to show.
+        w.plays = [play(n, ago=200 - n) for n in range(30)]
+        w.plays += [
+            play(40, "Goal", ago=50, team="MTL", points=1, score=(0, 1)),
+            play(41, "Tripping", ago=40, isPenalty=True),
+            play(42, "Goal", ago=9, team="MTL", points=1, score=(0, 2)),
+        ]
+        await pick(w, delay=10, score=("0", "2"))
+        await w.until(w.scenes)
+        await asyncio.sleep(1)
+        assert w.scenes() == [CODE]
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def amber_now(w):
+    return all(fading(w, g) and text(w, g)[6:8] == "00" for g in ("g1", "g2")) and (
+        color(w, "noma") == effects.AMBER_RGB
+    )
+
+
+def test_penalties(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        w.plays = [play(1, ago=100)]
+        await pick(w)
+        # Either team, and one light for several penalties on a whistle.
+        w.plays += [
+            play(2, "Fighting", ago=1, team="BOS", isPenalty=True),
+            play(3, "Fighting", ago=1, team="MTL", isPenalty=True),
+        ]
+        await w.until(lambda: amber_now(w))
+        assert "0026" in text(w, "g1")
+        await settled(w)
+        assert looks(w) == before
+        await asyncio.sleep(0.3)
+        assert len({c for c in w.scenes()}) == 1 and len(w.manager._penalties) == 1
+        # Too late to make sense, or not wanted.
+        w.calls.clear()
+        w.plays.append(play(4, "Hooking", ago=50, isPenalty=True))
+        await asyncio.sleep(0.3)
+        await w.do("switch", "turn_off", "penalties")
+        w.plays.append(play(5, "Hooking", ago=-20, isPenalty=True))
+        await asyncio.sleep(0.3)
+        assert not w.calls
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_flag_added_to_a_known_play_and_goal_over_it(tmp_path, monkeypatch):
+    async def scenario(w):
+        monkeypatch.setattr(manager, "PENALTY_SECONDS", {"football": 5, "hockey": 5})
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        w.plays = [play(1, "Rush", ago=2)]
+        await pick(w, league="nfl", away="BAL", home="CIN")
+        await w.until(lambda: fading(w, "g1"))
+        during, codes = looks(w), (text(w, "g1"), text(w, "g2"))
+        w.plays[0]["text"] = "Rush for 3 yards. PENALTY on BAL, Holding, declined."
+        await w.until(lambda: amber_now(w))
+        # A touchdown does not wait for the end of the flag.
+        w.plays.append(play(2, "Rushing Touchdown", team="CIN", points=6, score=(0, 7)))
+        flash = effects.build("Bengals", "Équipe", []).code
+        await w.until(lambda: flash in w.scenes(), 2)
+        await settled(w)
+        assert looks(w) == during and (text(w, "g1"), text(w, "g2")) == codes
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_flag_from_the_board_alone(tmp_path, monkeypatch):
+    async def scenario(w):
+        await pick(w, league="nfl", away="BAL", home="CIN")
+        last = {"id": "9", "type": {"text": "Punt"}, "text": "Punts. PENALTY on BAL"}
+        w.nfl = [event("BAL", "CIN", last=last)]
+        await w.until(lambda: amber_now(w))
+        await settled(w)
+        w.calls.clear()
+        await asyncio.sleep(0.3)
+        assert not w.calls
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_football_scores(tmp_path, monkeypatch):
+    async def scenario(w):
+        await pick(w, league="nfl", away="BAL", home="CIN")
+        for score in ("3", "4"):
+            w.nfl = [event("BAL", "CIN", ("0", score))]
+            await asyncio.sleep(0.2)
+        assert not w.scenes()
+        w.nfl = [event("BAL", "CIN", ("0", "10"))]
+        await w.until(w.scenes)
+        await w.until(lambda: len(w.manager._goals) == 1)
+        # The extra point, and the play itself, are the same touchdown.
+        w.plays = [
+            play(
+                1,
+                "Interception Return Touchdown",
+                ago=-5,
+                team="BAL",
+                points=6,
+                score=(0, 11),
+            ),
+        ]
+        w.plays[0]["team"] = {"$ref": f"x/teams/{tid('CIN')}"}
+        w.nfl = [event("BAL", "CIN", ("0", "11"))]
+        await asyncio.sleep(0.4)
+        assert len(w.manager._goals) == 1
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_field_goals_when_asked(tmp_path, monkeypatch):
+    async def scenario(w):
+        await pick(w, league="nfl", away="BAL", home="CIN")
+        w.nfl = [event("BAL", "CIN", ("0", "3"))]
+        await w.until(w.scenes)
+
+    run(scenario, tmp_path, monkeypatch, field_goals=True)
+
+
+def test_who_scored_when_the_other_team_had_the_ball(tmp_path, monkeypatch):
+    async def scenario(w):
+        w.plays = [play(1, "Rush", ago=60)]
+        await pick(w, league="nfl", away="BAL", home="CIN")
+        w.plays.append(
+            play(2, "Interception Return Touchdown", team="BAL", points=6, score=(0, 7))
+        )
+        await w.until(w.scenes)
+        assert w.scenes() == [effects.build("Bengals", "Équipe", []).code]
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_opponent_and_neutral(tmp_path, monkeypatch):
+    async def scenario(w):
+        await pick(w)
+        w.nhl = [event(score=("1", "0"))]
+        await asyncio.sleep(0.3)
+        assert not w.scenes()
+        await w.do("switch", "turn_on", "opponent")
+        await asyncio.sleep(0.2)
+        assert not w.scenes(), "turning it on does not replay an old goal"
+        bruins = effects.build("Bruins", "Équipe", []).code
+        w.nhl = [event(score=("2", "0"))]
+        await w.until(w.scenes)
+        assert w.scenes() == [bruins]
+        # Neutral: everyone's goals, whatever the switch says.
+        await w.do("switch", "turn_off", "opponent")
+        await w.do("select", "select_option", "side", option="Neutre")
+        w.nhl = [event(score=("3", "0"))]
+        await w.until(lambda: len(w.scenes()) == 2)
+        w.nhl = [event(score=("3", "1"))]
+        await w.until(lambda: len(w.scenes()) == 3)
+        assert w.scenes() == [bruins, bruins, CODE]
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_changing_game_during_the_wait_cancels(tmp_path, monkeypatch):
+    async def scenario(w):
+        w.plays = [play(1, ago=100)]
+        await pick(w, delay=1)
+        w.plays.append(play(2, "Goal", team="MTL", points=1, score=(0, 1)))
+        await w.until(lambda: w.manager._goals)
+        await w.do("select", "select_option", "watching", option="Aucun")
+        await asyncio.sleep(1.3)
+        assert not w.scenes()
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_overtime_winner_then_everything_is_put_away(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        await pick(w, score=("2", "2"))
+        await w.until(lambda: fading(w, "g1"))
+        w.nhl = [event(score=("2", "3"), state="post")]
+        await w.until(lambda: CODE in w.scenes())
+        assert w.state("select", "watching") != "Aucun", "not before the TV shows it"
+        assert w.state("sensor", "game") == "Terminé"
+        await w.until(lambda: w.state("select", "watching") == "Aucun", 6)
+        await settled(w)
+        assert looks(w) == before and w.manager._timer is None
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_board_losing_the_game_is_made_up_for(tmp_path, monkeypatch):
+    async def scenario(w):
+        await pick(w, score=("0", "2"))
+        w.single, w.nhl = event(score=("0", "2")), []
+        await asyncio.sleep(0.2)
+        assert w.state("sensor", "game") == "En cours"
+        w.single = event(score=("0", "3"))
+        await w.until(w.scenes)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_outage_and_long_sleep(tmp_path, monkeypatch):
+    async def scenario(w):
+        await pick(w, score=("0", "1"))
+        monkeypatch.setattr(manager, "LIVE_POLL", 0.02)
+        w.broken = True
+        await w.until(lambda: "inaccessible" in w.state("sensor", "game"))
+        w.nhl = [event(score=("0", "2"))]
+        w.broken = False
+        await w.until(w.scenes)
+        await settled(w)
+        # Hours later, goals missed while asleep are no news.
+        w.manager._read_at -= timedelta(hours=1)
+        w.nhl = [event(score=("0", "5"))]
+        await asyncio.sleep(0.4)
+        assert len(w.scenes()) == 1
+        w.nhl = [event(score=("0", "6"))]
+        await w.until(lambda: len(w.scenes()) == 2)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_utah_under_both_its_names(tmp_path, monkeypatch):
+    async def scenario(w):
+        for abbr in ("UTA", "UTAH"):
+            game = espn.parse_games("nhl", [event(abbr, "MTL")])[0]
+            assert game.away.name == "Mammoth"
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_buttons_and_every_mood(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        for mood in EFFECTS:
+            await w.do("select", "select_option", "effect", option=mood)
+            await w.do("button", "press", "test")
+            assert looks(w) == before
+        assert len(set(w.scenes())) == 4
+        assert w.messages == ["Canadiens : 3 ampoule(s)."] * 4
+        await w.do("button", "press", "test_penalty")
+        assert effects.amber(353) in w.scenes() and looks(w) == before
+        for light in ("g1", "g2", "noma"):
+            w.hass.states.async_set(f"light.{light}", "unavailable")
+        await w.do("button", "press", "test")
+        assert w.messages[-1] == "Aucune lumière disponible."
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_bulb_already_playing_its_own_scene(tmp_path, monkeypatch):
+    async def scenario(w):
+        s = w.hass.states.get("light.g1")
+        w.hass.states.async_set("light.g1", "on", {**s.attributes, "effect": "Scene"})
+        for button in ("test", "test_penalty"):
+            await w.do("button", "press", button)
+            assert text(w, "g1") == "0c0000"
+            assert fading(w, "g1") and not fading(w, "g2")
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_calibration_on_a_play(tmp_path, monkeypatch):
+    async def scenario(w):
+        await w.do("button", "press", "calibrate")
+        assert "attends qu'il commence" in w.messages[-1]
+        w.plays = [play(1, ago=100)]
+        await pick(w, delay=30)
+        await w.do("button", "press", "calibrate")
+        # A face-off shows a clock that has been standing still: not a mark.
+        w.plays.append(play(2, "Face Off", clock="6:22"))
+        w.plays.append(play(3, "Shot", clock="6:22"))
+        await asyncio.sleep(0.3)
+        assert "Pèse" not in w.messages[-1]
+        w.plays.append(play(4, "Shot", ago=2, clock="6:30"))
+        await w.until(lambda: "Pèse encore" in w.messages[-1])
+        assert "13:30 (période 1)" in w.messages[-1], "the TV counts down"
+        await asyncio.sleep(1)
+        await w.do("button", "press", "calibrate")
+        await w.until(lambda: "réglé" in w.messages[-1])
+        assert w.state("number", "tv_delay") == "4"
+        assert int(w.state("sensor", "lag")) in (0, 1, 2)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_calibration_on_the_clock_alone(tmp_path, monkeypatch):
+    async def scenario(w):
+        monkeypatch.setattr(manager, "CLOCK_FALLBACK", 0.2)
+        await pick(w, league="nfl", away="BAL", home="CIN")
+        await w.do("button", "press", "calibrate")
+        await asyncio.sleep(0.4)
+        w.nfl = [event("BAL", "CIN", clock="7:45")]
+        await w.until(lambda: w.messages and "affiche 7:45" in w.messages[-1])
+        await w.do("button", "press", "calibrate")
+        await w.until(lambda: "réglé" in w.messages[-1])
+        assert w.state("number", "tv_delay") == "16"
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_calibration_football_words(tmp_path, monkeypatch):
+    async def scenario(w):
+        w.plays = [play(1, ago=100)]
+        await pick(w, league="nfl", away="BAL", home="CIN")
+        await w.do("button", "press", "calibrate")
+        w.plays.append(play(2, "Rush", clock="2:52"))
+        await w.until(lambda: w.messages and "part à 2:52" in w.messages[-1])
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+HABS = (
+    "0c0a0a0200f003e80161000000000a0a02000000000000016103e80a0a02000003e8016100000000"
+)
+
+
+def test_ambience_from_choice_to_end(tmp_path, monkeypatch):
+    async def scenario(w):
         old = w.hass.states.get("light.g1")
         w.hass.states.async_set("light.g1", "on", {**old.attributes, "effect": "Scene"})
         old = w.hass.states.get("light.noma")
         w.hass.states.async_set("light.noma", "off", old.attributes)
         before = looks(w)
-
-        def play(own="0", state="in"):
-            w.events = [event("MTL", own, state, other=("BOS", "0", "ffb81c"))]
-
         await w.do("select", "select_option", "ambience", option="Mon équipe")
         await asyncio.sleep(0.2)
         assert looks(w) == before, "nothing without a game"
-        w.next = event("MTL", None, "pre", eid="1", hours=30)
-        await w.do("select", "select_option", "team", option="Canadiens")
-        await w.until(lambda: w.manager.game)
-        await asyncio.sleep(0.2)
-        assert looks(w) == before, "nothing before the game"
 
-        play()
-        await w.do("number", "set_value", "delay", value=0)
-        await w.do("select", "select_option", "team", option="Canadiens")
+        # On well before the game starts.
+        await pick(w, state="pre", minutes=120)
         await w.until(lambda: color(w, "noma") == (255, 0, 0) and fading(w, "g2"))
-        # Blue, real white, red, in gradient mode, slow, at the bulb's own level.
-        habs = (
-            "0c0a0a0200f003e801610000000" + "00a0a02000000000000016103e8"
-            "0a0a02000003e8016100000000"
-        )
-        assert text(w, "g1") == text(w, "g2") == habs
+        assert text(w, "g1") == text(w, "g2") == HABS
         assert w.hass.states.get("light.noma").state == "on"
         await w.do("number", "set_value", "fade_speed", value=3)
-        await w.until(lambda: text(w, "g2") == habs.replace("0a0a02", "030302"))
+        await w.until(lambda: text(w, "g2") == HABS.replace("0a0a02", "030302"))
 
         await w.do("select", "select_option", "ambience", option="Les deux équipes")
         await w.until(lambda: "0029" in text(w, "g2"))
         assert "00f0" in text(w, "g1") and color(w, "noma") == (255, 0, 0)
+        # Changing sides swaps the lamps.
+        await w.do("select", "select_option", "side", option="Bruins")
+        await w.until(lambda: "0029" in text(w, "g1") and "00f0" in text(w, "g2"))
 
-        # A goal flashes, then the ambience comes back.
-        during, codes = looks(w), (text(w, "g1"), text(w, "g2"))
-        w.calls.clear()
-        play("1")
-        await w.until(lambda: effects.CANADIENS_CODE in w.scenes())
-        await w.until(lambda: not w.manager._flash_lock.locked())
-        await asyncio.sleep(0.2)
-        assert looks(w) == during and (text(w, "g1"), text(w, "g2")) == codes
-
-        # The end waits for the TV, then everything is as before.
-        play("1", "post")
-        await w.until(lambda: "Match en cours" not in w.state("sensor", "game"))
-        await asyncio.sleep(0.5)
-        assert looks(w) == during
-        await w.until(lambda: w.manager._ambient is None, 6)
+        await w.do("select", "select_option", "watching", option="Aucun")
+        await w.until(lambda: w.manager.lights.ambient is None)
+        await settled(w)
         after = looks(w)
         assert after["light.g2"] == before["light.g2"]
-        assert after["light.g1"] == before["light.g1"]
-        assert text(w, "g1") == "0c0000"
+        assert after["light.g1"] == before["light.g1"] and text(w, "g1") == "0c0000"
         # An unlit bulb has no colour to give back.
         assert after["light.noma"][0] == "off"
 
@@ -492,16 +854,12 @@ def test_ambience_during_the_game(tmp_path, monkeypatch):
 
 def test_ambience_places_teams_and_dominant_colours(tmp_path, monkeypatch):
     async def scenario(w):
-        w.events = [event("MTL", other=("BOS", "0", "ffb81c"))]
         await w.do("select", "select_option", "ambience", option="Les deux équipes")
-        await w.do("select", "select_option", "team", option="Canadiens")
+        await pick(w)
         await w.until(lambda: fading(w, "g1") and color(w, "dead") != (5, 5, 5))
         await asyncio.sleep(0.2)
-        # Chosen lamps are the opponent's, and only those.
         assert "0029" in text(w, "g2") and "00f0" in text(w, "g1")
-        # Without a scene engine: one main colour each.
-        assert color(w, "noma") == (255, 0, 0)
-        assert color(w, "dead") == (0, 0, 255)
+        assert color(w, "noma") == (255, 0, 0) and color(w, "dead") == (0, 0, 255)
         assert color(w, "extra")[0] == 255 and color(w, "extra")[2] < 40
 
     def bulbs(hass):
@@ -517,168 +875,178 @@ def test_ambience_places_teams_and_dominant_colours(tmp_path, monkeypatch):
     )
 
 
-def test_ambience_stops_on_request(tmp_path, monkeypatch):
+def test_one_globe_and_one_noma_show_both_teams(tmp_path, monkeypatch):
+    async def scenario(w):
+        await pick(w, away="BOS", home="TOR")  # neutral: both teams
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        await w.until(lambda: fading(w, "g1") and color(w, "noma") != (1, 2, 3))
+        assert "0029" in text(w, "g1") and color(w, "noma")[2] == 255
+
+    run(scenario, tmp_path, monkeypatch, lights=["light.noma", "light.g1"])
+
+
+def test_ambience_and_lights_changed_by_hand(tmp_path, monkeypatch):
     async def scenario(w):
         before = looks(w)
-        for key, off, on in (
-            ("ambience", "Aucune", "Mon équipe"),
-            ("team", "Aucun", "Canadiens"),
-        ):
-            await watch(w, "Canadiens")
-            await w.do("select", "select_option", "ambience", option="Mon équipe")
-            await w.until(lambda: color(w, "noma") == (255, 0, 0))
-            await w.do("select", "select_option", key, option=off)
-            await w.until(lambda: w.manager._ambient is None)
-            assert looks(w) == before
-        # A lamp turned off by hand stays off, and is not coloured again.
-        await watch(w, "Canadiens")
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        await pick(w)
         await w.until(lambda: color(w, "noma") == (255, 0, 0))
+        # A bulb that comes back late joins in.
+        w.hass.states.async_set("light.dead", "on", {"rgb_color": (5, 5, 5)})
+        await w.until(lambda: color(w, "dead") == (0, 0, 255))
         noma = w.hass.states.get("light.noma")
         w.hass.states.async_set("light.noma", "off", noma.attributes)
         await asyncio.sleep(0.3)
         assert w.hass.states.get("light.noma").state == "off"
-        await w.do("select", "select_option", "team", option="Aucun")
-        await w.until(lambda: w.manager._ambient is None)
+        await w.do("select", "select_option", "ambience", option="Aucune")
+        await w.until(lambda: w.manager.lights.ambient is None)
+        await settled(w)
         assert w.hass.states.get("light.noma").state == "off"
+        assert looks(w)["light.g1"] == before["light.g1"]
 
     run(scenario, tmp_path, monkeypatch)
 
 
-def test_ambience_survives_reload_and_a_crash(tmp_path, monkeypatch):
+def test_ambience_button(tmp_path, monkeypatch):
     async def scenario(w):
         before = looks(w)
-        await w.do("select", "select_option", "ambience", option="Mon équipe")
-        await watch(w, "Canadiens")
-        await w.until(lambda: color(w, "noma") == (255, 0, 0))
-        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
-        stored = await w.manager._store.async_load()
-        assert len(stored["states"]) == 3
-
-        # A new start with the bulbs still coloured, as after a power cut.
-        fresh = manager.SportLights(w.hass, entry)
-        await fresh.load()
-        fresh.start(w.hass)
-        await w.until(lambda: fresh._ambient is None)
-        assert looks(w) == before
-        w.manager._ambient = None
-
-        await w.hass.config_entries.async_reload(entry.entry_id)
-        await w.until(lambda: color(w, "noma") == (255, 0, 0))
-        await w.hass.config_entries.async_unload(entry.entry_id)
-        assert looks(w) == before
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_ambience_reaches_a_late_bulb_and_the_test_button(tmp_path, monkeypatch):
-    async def scenario(w):
-        before = looks(w)
-        # Works with the ambience set to none, and stops on a second press.
         await w.do("button", "press", "test_ambience")
         await w.until(lambda: fading(w, "g1") and "Pèse encore" in w.messages[-1])
-        assert color(w, "noma") == (255, 0, 0)
-        # Settings follow live, and a goal can be tried on top.
         await w.do("number", "set_value", "fade_speed", value=2)
         await w.until(lambda: text(w, "g1").startswith("0c020202"))
         fade = text(w, "g1")
         await w.do("button", "press", "test")
-        assert effects.CANADIENS_CODE in w.scenes()
-        assert fading(w, "g1") and text(w, "g1") == fade
+        assert CODE in w.scenes() and fading(w, "g1") and text(w, "g1") == fade
         await w.do("button", "press", "test_ambience")
-        await w.until(lambda: w.manager._preview.done())
+        await w.until(lambda: w.manager.lights.ambient is None)
+        await settled(w)
         assert looks(w) == before
-        # Left alone, it ends by itself.
         monkeypatch.setattr(manager, "PREVIEW_SECONDS", 0.2)
-        await w.do("select", "select_option", "ambience", option="Les deux équipes")
         await w.do("button", "press", "test_ambience")
-        await w.until(lambda: "Pas d'adversaire" in w.messages[-1])
-        await w.until(lambda: w.manager._preview.done())
+        await w.until(lambda: fading(w, "g1"))
+        await w.until(lambda: w.manager.lights.ambient is None)
+        await settled(w)
         assert looks(w) == before
-        await w.do("select", "select_option", "ambience", option="Mon équipe")
-        await watch(w, "Canadiens")
-        await w.until(lambda: color(w, "noma") == (255, 0, 0))
-        w.hass.states.async_set("light.dead", "on", {"rgb_color": (5, 5, 5)})
-        await w.until(lambda: color(w, "dead") == (0, 0, 255))
+        # During a game without ambience, reading the score does not cut it.
+        monkeypatch.setattr(manager, "PREVIEW_SECONDS", 30)
+        await pick(w)
+        await w.do("button", "press", "test_ambience")
+        await w.until(lambda: fading(w, "g1"))
+        await asyncio.sleep(0.4)
+        assert fading(w, "g1")
 
     run(scenario, tmp_path, monkeypatch)
 
 
-def test_ambience_button_during_a_game(tmp_path, monkeypatch):
+def test_reload_restart_and_crash(tmp_path, monkeypatch):
     async def scenario(w):
         before = looks(w)
-        await watch(w, "Canadiens")
-        await w.do("button", "press", "test_ambience")
-        await w.until(lambda: fading(w, "g1"))
-        await asyncio.sleep(0.4)
-        assert fading(w, "g1"), "reading the score does not cut it short"
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        label = await pick(w)
+        await w.do("select", "select_option", "side", option="Bruins")
+        await w.until(lambda: "0029" in text(w, "g1"))
         entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        assert len((await w.manager.lights._store.async_load())["states"]) == 3
+
+        # A new start with the bulbs still coloured, as after a power cut.
+        fresh = manager.SportLights(w.hass, entry)
+        await fresh.lights.load()
+        fresh.start(w.hass)
+        await w.until(lambda: fresh.lights.ambient is None)
+        await w.until(lambda: not fresh.lights.lock.locked())
+        assert looks(w) == before
+        await fresh.stop()
+        w.manager.lights.ambient = None
+
+        # A reload finds the same game, side and ambience, and goals still count.
+        await w.hass.config_entries.async_reload(entry.entry_id)
+        await w.until(lambda: w.state("select", "watching") == label)
+        assert w.state("select", "side") == "Bruins"
+        await w.until(lambda: fading(w, "g1") and "0029" in text(w, "g1"))
+        w.nhl = [event(score=("1", "0"))]
+        bruins = effects.build("Bruins", "Équipe", []).code
+        await w.until(lambda: bruins in w.scenes())
+        await settled(w)
         await w.hass.config_entries.async_unload(entry.entry_id)
         assert looks(w) == before
 
     run(scenario, tmp_path, monkeypatch)
 
 
-def test_choice_goes_back_to_none_after_the_game(tmp_path, monkeypatch):
+def test_reload_during_a_flash_restores(tmp_path, monkeypatch):
     async def scenario(w):
-        await watch(w, "Canadiens", "2")
-        w.next = event("MTL", None, "pre", eid="2", hours=48)
-        w.events = [event("MTL", "3", "post")]
+        before = looks(w)
+        await pick(w)
+        w.nhl = [event(score=("0", "1"))]
         await w.until(w.scenes)
-        assert w.state("select", "team") == "Canadiens", "not before the TV shows it"
-        await w.until(lambda: w.state("select", "team") == "Aucun", 6)
-        assert not w.manager._goals and w.manager._timer is None
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        await w.hass.config_entries.async_reload(entry.entry_id)
+        await asyncio.sleep(1.3)
+        assert looks(w) == before
 
     run(scenario, tmp_path, monkeypatch)
 
 
-def test_choice_kept_when_asked(tmp_path, monkeypatch):
+def test_choices_survive_a_restart(tmp_path, monkeypatch):
     async def scenario(w):
-        await watch(w, "Canadiens", "2")
-        w.next = event("MTL", None, "pre", eid="2", hours=48)
-        w.events = [event("MTL", "2", "post")]
-        await w.until(lambda: w.manager._ending)
-        await w.until(lambda: w.manager._ending.done())
-        assert w.state("select", "team") == "Canadiens"
+        assert w.state("select", "watching") == "Vieux match, lun. 19 h 00"
+        assert w.state("select", "effect") == "Party"
+        assert w.state("number", "tv_delay") == "33"
+        assert w.state("switch", "opponent") == "on"
+        assert w.state("switch", "penalties") == "off"
+        # The game is long gone: once ESPN says so, nothing is chosen.
+        w.single = {"id": "77"}
+        monkeypatch.setattr(manager, "ERROR_POLL", 0.05)
+        await w.manager.poll()
+        assert w.state("select", "watching") == "Aucun"
 
-    run(scenario, tmp_path, monkeypatch, stop_after=False)
+    old = {"league": "nhl", "event_id": "77", "day": "20261201", "side": "Bruins"}
+    run(
+        scenario,
+        tmp_path,
+        monkeypatch,
+        restore={
+            "select.sport_lights_game": ("Vieux match, lun. 19 h 00", old),
+            "select.sport_lights_effect": "Party",
+            "number.sport_lights_tv_delay": "33",
+            "switch.sport_lights_opponent_effects": "on",
+            "switch.sport_lights_amber_on_penalties": "off",
+        },
+    )
 
 
-def test_board_moving_to_the_next_day_keeps_the_game(tmp_path, monkeypatch):
+def test_options_and_removal(tmp_path, monkeypatch):
     async def scenario(w):
-        await watch(w, "Canadiens", "2")
-        w.next = event("MTL", None, "pre", eid="2", hours=20)
-        w.single = event("MTL", "2")
-        w.events = [event("BOS", eid="9", hours=20, state="pre")]
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        form = await w.hass.config_entries.options.async_init(entry.entry_id)
+        await w.hass.config_entries.options.async_configure(
+            form["flow_id"], {"lights": ["light.noma"], "field_goals": False}
+        )
+        await w.hass.async_block_till_done()
+        await w.do("button", "press", "test")
+        assert not w.messages and not w.scenes(), "phone and other lamps cleared"
+        await pick(w)
+        await w.hass.config_entries.async_remove(entry.entry_id)
+        asked = w.requests
         await asyncio.sleep(0.3)
-        assert "Match en cours" in w.state("sensor", "game")
-        w.single = event("MTL", "3", "post")
-        await w.until(w.scenes)
+        assert w.requests == asked
 
     run(scenario, tmp_path, monkeypatch)
 
 
-def test_goals_from_a_long_sleep_are_old_news(tmp_path, monkeypatch):
+def test_upgrade_drops_the_old_controls(tmp_path, monkeypatch):
     async def scenario(w):
-        await watch(w, "Canadiens", "1")
-        w.manager._read_at -= timedelta(hours=1)
-        w.events = [event("MTL", "4")]
-        await asyncio.sleep(0.4)
-        assert not w.scenes()
-        w.events = [event("MTL", "5")]
-        await w.until(w.scenes)
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        registry = er.async_get(w.hass)
+        for domain, key in (("select", "team"), ("number", "delay")):
+            registry.async_get_or_create(
+                domain, DOMAIN, f"{entry.entry_id}_{key}", config_entry=entry
+            )
+        await w.hass.config_entries.async_reload(entry.entry_id)
+        assert w.eid("select", "team") is None and w.eid("number", "delay") is None
+        assert w.eid("select", "watching") and w.eid("number", "tv_delay")
 
     run(scenario, tmp_path, monkeypatch)
-
-
-def test_utah_under_both_its_names(tmp_path, monkeypatch):
-    async def scenario(w):
-        await watch(w, "Mammoth")
-        for i, abbr in enumerate(("UTA", "UTAH"), 1):
-            w.events = [event(abbr, str(i))]
-            await w.until(lambda i=i: len(w.scenes()) == i, 6)
-        assert TEAMS["Mammoth"][2] == "UTAH"
-
-    run(scenario, tmp_path, monkeypatch, teams=["Mammoth"])
 
 
 def test_a_failing_bulb_does_not_spoil_the_rest(tmp_path, monkeypatch):
@@ -693,196 +1061,8 @@ def test_a_failing_bulb_does_not_spoil_the_rest(tmp_path, monkeypatch):
 
         w.hass.services.async_register("light", "turn_on", broken)
         await w.do("button", "press", "test")
-        assert effects.CANADIENS_CODE in w.scenes()
-        assert looks(w)["light.g1"] == before["light.g1"]
-        await w.do("button", "press", "test")
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_one_globe_and_one_noma_show_both_teams(tmp_path, monkeypatch):
-    async def scenario(w):
-        w.next = event("MTL", None, "pre", hours=5, other=("BOS", None, None))
-        await w.do("select", "select_option", "ambience", option="Les deux équipes")
-        await w.do("select", "select_option", "team", option="Canadiens")
-        await w.until(lambda: w.manager.opponent == "Bruins")
-        await w.do("button", "press", "test_ambience")
-        await w.until(lambda: fading(w, "g1") and color(w, "noma") != (1, 2, 3))
-        assert "00f0" in text(w, "g1")
-        assert color(w, "noma")[0] == 255 and color(w, "noma")[2] < 40
-
-    run(scenario, tmp_path, monkeypatch, lights=["light.noma", "light.g1"])
-
-
-def test_football(tmp_path, monkeypatch):
-    async def scenario(w):
-        await watch(w, "Bengals", "0")
-        for score in ("3", "4"):
-            w.events = [event("CIN", score)]
-            await asyncio.sleep(0.2)
-        assert not w.scenes()
-        w.events = [event("CIN", "10")]
-        await w.until(w.scenes)
-        assert "0012" in w.scenes()[0]
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_field_goals_when_asked(tmp_path, monkeypatch):
-    async def scenario(w):
-        await watch(w, "Bengals", "0")
-        w.events = [event("CIN", "3")]
-        await w.until(w.scenes)
-
-    run(scenario, tmp_path, monkeypatch, field_goals=True)
-
-
-def test_changing_team_during_the_wait_cancels(tmp_path, monkeypatch):
-    async def scenario(w):
-        await watch(w, "Canadiens", "0")
-        await w.do("number", "set_value", "delay", value=1)
-        w.events = [event("MTL", "1")]
-        await w.until(lambda: w.manager._goals)
-        await w.do("select", "select_option", "team", option="Aucun")
-        await asyncio.sleep(1.3)
-        assert not w.scenes()
-        asked = w.requests
-        await asyncio.sleep(0.3)
-        assert w.requests == asked, "nothing is read when no team is chosen"
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_test_button_and_every_mood(tmp_path, monkeypatch):
-    async def scenario(w):
-        before = looks(w)
-        for mood in EFFECTS:
-            await w.do("select", "select_option", "effect", option=mood)
-            await w.do("button", "press", "test")
-            assert looks(w) == before
-        assert len(set(w.scenes())) == 4
-        assert w.messages == ["Canadiens : 3 ampoule(s)."] * 4
-        for light in ("g1", "g2", "noma"):
-            w.hass.states.async_set(f"light.{light}", "unavailable")
-        await w.do("button", "press", "test")
-        assert w.messages[-1] == "Aucune lumière disponible."
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_bulb_already_playing_its_own_scene(tmp_path, monkeypatch):
-    async def scenario(w):
-        s = w.hass.states.get("light.g1")
-        w.hass.states.async_set("light.g1", "on", {**s.attributes, "effect": "Scene"})
-        await w.do("button", "press", "test")
-        assert w.hass.states.get("text.g1_scene").state == "0c0000"
-        assert w.hass.states.get("light.g1").attributes["effect"] == "Scene"
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_calibration(tmp_path, monkeypatch):
-    async def scenario(w):
-        await w.do("button", "press", "calibrate")
-        assert "attends que le match commence" in w.messages[-1]
-        await watch(w, "Canadiens", "0")
-        await w.do("button", "press", "calibrate")
-        w.events = [event("MTL", "0", clock="19:55")]
-        await w.until(lambda: "19:55" in w.messages[-1])
-        await asyncio.sleep(1)
-        await w.do("button", "press", "calibrate")
-        await w.until(lambda: "réglé" in w.messages[-1])
-        assert w.state("number", "delay") == "11"
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_next_game_and_outage(tmp_path, monkeypatch):
-    async def scenario(w):
-        w.next = event("MTL", None, "pre", eid="7", hours=30)
-        await w.do("select", "select_option", "team", option="Canadiens")
-        await w.until(lambda: "Prochain" in w.state("sensor", "game"))
-        await w.until(lambda: w.messages and "Prochain" in w.messages[-1])
-        w.broken = True
-        await w.do("select", "select_option", "team", option="Bruins")
-        await w.until(lambda: "inaccessible" in w.state("sensor", "game"))
-        w.broken = False
-        w.events = [event("BOS")]
-        await w.until(lambda: "Match en cours" in w.state("sensor", "game"))
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_outage_during_a_game_does_not_lose_the_goal(tmp_path, monkeypatch):
-    async def scenario(w):
-        await watch(w, "Canadiens", "1")
-        w.broken = True
-        await w.until(lambda: "inaccessible" in w.state("sensor", "game"))
-        w.events = [event("MTL", "2")]
-        w.broken = False
-        await w.until(w.scenes, 12)
-
-    monkeypatch.setattr(manager, "ERROR_POLL", 0.05)
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_choices_survive_a_restart(tmp_path, monkeypatch):
-    async def scenario(w):
-        await w.until(lambda: w.manager.game is not None or w.requests)
-        assert w.state("select", "team") == "Bengals"
-        assert w.state("select", "effect") == "Party"
-        assert w.state("number", "delay") == "33"
-        assert w.state("switch", "opponent") == "on"
-        await asyncio.sleep(0.2)
-        assert not w.messages
-
-    run(
-        scenario,
-        tmp_path,
-        monkeypatch,
-        restore={
-            "select.sport_lights_watching": "Bengals",
-            "select.sport_lights_effect": "Party",
-            "number.sport_lights_tv_delay": "33",
-            "switch.sport_lights_opponent_effects": "on",
-        },
-    )
-
-
-def test_options_reload_and_removal(tmp_path, monkeypatch):
-    async def scenario(w):
-        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
-        await watch(w, "Canadiens")
-        form = await w.hass.config_entries.options.async_init(entry.entry_id)
-        await w.hass.config_entries.options.async_configure(
-            form["flow_id"],
-            {"lights": ["light.noma"], "teams": ["Oilers"], "field_goals": False},
-        )
-        await w.hass.async_block_till_done()
-        state = w.hass.states.get(w.eid("select", "team"))
-        assert state.attributes["options"] == ["Aucun", "Oilers"]
-        said = len(w.messages)
-        await w.do("button", "press", "test")
-        assert len(w.messages) == said, "the phone was cleared"
-        assert not w.scenes()
-        await w.hass.config_entries.async_remove(entry.entry_id)
-        asked = w.requests
-        await asyncio.sleep(0.3)
-        assert w.requests == asked
-
-    run(scenario, tmp_path, monkeypatch)
-
-
-def test_reload_during_a_flash_restores(tmp_path, monkeypatch):
-    async def scenario(w):
-        before = looks(w)
-        await watch(w, "Canadiens")
-        w.events = [event("MTL", "1")]
-        await w.until(w.scenes)
-        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
-        await w.hass.config_entries.async_reload(entry.entry_id)
-        await asyncio.sleep(1.3)
-        assert looks(w) == before
+        assert CODE in w.scenes() and looks(w)["light.g1"] == before["light.g1"]
+        await w.do("button", "press", "test_penalty")
 
     run(scenario, tmp_path, monkeypatch)
 
@@ -891,7 +1071,7 @@ def test_effect_codes():
     slow = "0c46460100f003e803e80000000046460100000000000003e803e8464601000003e803e800000000"
     pal = effects.team_colors("Canadiens", [])
     assert "0c" + "".join(effects._unit(c, 70, False) for c in pal) == slow
-    for team in TEAMS:
+    for team in TEAMS.values():
         for mood in EFFECTS:
             for reported in ([], ["000000"], ["002d62", "c8102e"], ["bad"]):
                 effect = effects.build(team, mood, reported)
@@ -901,7 +1081,7 @@ def test_effect_codes():
 
 
 def test_ambience_colours():
-    for team in TEAMS:
+    for team in TEAMS.values():
         for reported in ([], ["000000"], ["002d62", "c8102e"], ["bad"]):
             palette = effects.ambience(team, reported)
             assert effects.DARK not in palette
@@ -913,7 +1093,7 @@ def test_ambience_colours():
 
 
 def test_every_team_has_its_colours():
-    for team in TEAMS:
+    for team in TEAMS.values():
         palette = effects.ambience(team, [])
         if team in ("Kings", "Raiders"):  # black and silver
             assert palette == [effects.WHITE]
@@ -928,18 +1108,26 @@ def test_every_team_has_its_colours():
     assert effects.ambience("?", ["000000"]) == [effects.WHITE]
 
 
+def test_long_play_by_play_is_read_to_its_end(tmp_path, monkeypatch):
+    async def scenario(w):
+        w.plays = [play(n, ago=500 - n) for n in range(24)]
+        game = espn.parse_games("nhl", [event()])[0]
+        reader = espn.Plays(manager.async_get_clientsession(None), game)
+        assert len(await reader.read()) == 24
+        # The page turns between two readings: nothing falls in the crack.
+        w.plays += [play(n) for n in range(24, 27)]
+        assert {p.id for p in await reader.read()} == {str(n) for n in range(27)}
+        assert {"24", "25", "26"} <= {p.id for p in await reader.read()}
+        w.plays += [play(n) for n in range(27, 120)]
+        assert (await reader.read())[-1].id == "119"
+
+    run(scenario, tmp_path, monkeypatch)
+
+
 def test_parser():
-    assert len(NHL) == 32 and len(NFL) == 32
-    old, new = event("MTL", "1", "post", "1", hours=-20), event("MTL", eid="2")
-    assert espn.parse_events([old, new], "MTL").game.event_id == "2"
-    odd = copy.deepcopy(new)
-    odd["competitions"][0]["competitors"][0]["score"] = {"value": 4.0}
-    assert espn.parse_events([odd], "MTL").game.score == 4
-    assert espn.parse_events(None, "MTL").game is None
-    assert espn.parse_events([{}], "MTL").game is None
-    try:
-        espn.parse_events(["?"], "MTL")
-    except espn.EspnError:
-        pass
-    else:
-        raise AssertionError("a strange answer must be reported as an ESPN error")
+    assert len(NHL) == 32 and len(NFL) == 32 and len(TEAMS) == 64
+    assert espn.parse_games("nhl", None) == []
+    assert espn.parse_games("nhl", ["?", {}, {"id": 1, "competitions": [{}]}]) == []
+    assert espn.parse_plays(["?", {}, None]) == []
+    bare = espn.parse_plays([{"id": 1}])[0]
+    assert bare.at is None and not bare.penalty and not bare.points

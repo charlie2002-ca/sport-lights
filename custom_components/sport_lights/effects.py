@@ -141,3 +141,13 @@ def fade(palette: list, speed: int, level: int) -> str:
         for color in palette
     ]
     return "0c" + "".join(units)
+
+
+AMBER = (38, 1000)
+AMBER_RGB = _to_rgb(AMBER)
+
+
+def amber(level: int) -> str:
+    """Return a still scene, the yellow-orange of a flag."""
+    level = max(10, min(1000, level))
+    return f"0c0a0a00{AMBER[0]:04x}{AMBER[1]:04x}{level:04x}00000000"

@@ -10,11 +10,7 @@ from .const import (
     CONF_LIGHTS,
     CONF_OPPONENT_LIGHTS,
     CONF_PHONE,
-    CONF_STOP_AFTER,
-    CONF_TEAMS,
-    DEFAULT_TEAMS,
     DOMAIN,
-    TEAMS,
 )
 
 
@@ -39,19 +35,7 @@ def _schema(current: dict) -> vol.Schema:
                 selector.EntitySelectorConfig(domain="notify", integration="mobile_app")
             ),
             vol.Required(
-                CONF_TEAMS, default=current.get(CONF_TEAMS, DEFAULT_TEAMS)
-            ): selector.SelectSelector(
-                selector.SelectSelectorConfig(
-                    options=sorted(TEAMS),
-                    multiple=True,
-                    mode=selector.SelectSelectorMode.DROPDOWN,
-                )
-            ),
-            vol.Required(
                 CONF_FIELD_GOALS, default=current.get(CONF_FIELD_GOALS, False)
-            ): selector.BooleanSelector(),
-            vol.Required(
-                CONF_STOP_AFTER, default=current.get(CONF_STOP_AFTER, True)
             ): selector.BooleanSelector(),
         }
     )
@@ -61,13 +45,11 @@ def _errors(data: dict) -> dict[str, str]:
     errors = {}
     if not data.get(CONF_LIGHTS):
         errors[CONF_LIGHTS] = "no_light"
-    if not data.get(CONF_TEAMS):
-        errors[CONF_TEAMS] = "no_team"
     return errors
 
 
 class SportLightsConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Ask for lights, a phone and teams."""
+    """Ask for lights and a phone."""
 
     VERSION = 1
 

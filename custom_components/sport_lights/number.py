@@ -9,11 +9,11 @@ from .entity import SportLightsEntity
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
     """Add the numbers."""
-    async_add_entities([DelayNumber(entry, "delay"), FadeSpeed(entry, "fade_speed")])
+    async_add_entities([DelayNumber(entry, "tv_delay"), FadeSpeed(entry, "fade_speed")])
 
 
 class DelayNumber(SportLightsEntity, RestoreNumber):
-    """How far the TV is behind the live score."""
+    """How far the TV is behind the arena."""
 
     _attr_entity_category = EntityCategory.CONFIG
 
