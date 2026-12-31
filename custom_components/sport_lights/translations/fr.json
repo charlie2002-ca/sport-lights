@@ -7,13 +7,11 @@
         "data": {
           "lights": "Lumières",
           "phone": "Téléphone à aviser",
-          "field_goals": "Flasher aussi pour les placements au football",
-          "opponent_lights": "Lampes de l'adversaire (ambiance)"
+          "field_goals": "Flasher aussi pour les placements au football"
         },
         "data_description": {
           "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
-          "phone": "Sert à la calibration et aux tests.",
-          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux."
+          "phone": "Sert à la calibration et aux tests."
         }
       }
     },
@@ -32,13 +30,11 @@
         "data": {
           "lights": "Lumières",
           "phone": "Téléphone à aviser",
-          "field_goals": "Flasher aussi pour les placements au football",
-          "opponent_lights": "Lampes de l'adversaire (ambiance)"
+          "field_goals": "Flasher aussi pour les placements au football"
         },
         "data_description": {
           "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
-          "phone": "Sert à la calibration et aux tests.",
-          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux."
+          "phone": "Sert à la calibration et aux tests."
         }
       }
     },
@@ -59,6 +55,21 @@
       },
       "ambience": {
         "name": "Ambiance"
+      },
+      "lamp": {
+        "name": "Lampe : {lamp}"
+      },
+      "edited_team": {
+        "name": "Couleurs d'équipe : équipe"
+      },
+      "color_1": {
+        "name": "Couleurs d'équipe : couleur 1"
+      },
+      "color_2": {
+        "name": "Couleurs d'équipe : couleur 2"
+      },
+      "color_3": {
+        "name": "Couleurs d'équipe : couleur 3"
       }
     },
     "number": {
@@ -67,6 +78,9 @@
       },
       "fade_speed": {
         "name": "Vitesse du dégradé"
+      },
+      "margin": {
+        "name": "Marge de sécurité"
       }
     },
     "button": {
@@ -87,6 +101,9 @@
       },
       "test_ambience": {
         "name": "Test ambiance"
+      },
+      "reset_colors": {
+        "name": "Couleurs d'équipe : remettre celles d'origine"
       }
     },
     "sensor": {

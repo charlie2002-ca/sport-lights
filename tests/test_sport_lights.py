@@ -28,7 +28,7 @@ from homeassistant.helpers import label_registry as lr
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
-from custom_components.sport_lights import effects, espn, lights, manager
+from custom_components.sport_lights import colors, effects, espn, lights, manager
 from custom_components.sport_lights.const import DOMAIN, EFFECTS, NFL, NHL, TEAMS
 
 
@@ -184,7 +184,7 @@ class World:
 
 
 @asynccontextmanager
-async def world(tmp_path, monkeypatch, restore=None, setup=None, **answers):
+async def world(tmp_path, monkeypatch, restore=None, setup=None, old=None, **answers):
     """Start a core, add the integration through its form, and clean up."""
     (tmp_path / "custom_components").mkdir()
     (tmp_path / "custom_components" / DOMAIN).symlink_to(
@@ -324,6 +324,9 @@ async def world(tmp_path, monkeypatch, restore=None, setup=None, **answers):
     }
     done = await flows.async_configure(form["flow_id"], data)
     assert done["type"] == "create_entry", done
+    if old:  # answers given to an older version
+        entry = hass.config_entries.async_entries(DOMAIN)[0]
+        hass.config_entries.async_update_entry(entry, data={**entry.data, **old})
     await hass.async_block_till_done()
     try:
         yield w
@@ -375,6 +378,7 @@ async def pick(w, *, delay=0, league="nhl", **kw):
     await w.manager._list_games()
     label = w.manager._label(w.manager.games[0])
     await w.do("number", "set_value", "tv_delay", value=delay)
+    await w.do("number", "set_value", "margin", value=0)
     await w.do("select", "select_option", "watching", option=label)
     await asyncio.sleep(0.15)
     return label
@@ -777,7 +781,7 @@ def test_calibration_on_a_play(tmp_path, monkeypatch):
         await asyncio.sleep(1)
         await w.do("button", "press", "calibrate")
         await w.until(lambda: "réglé" in w.messages[-1])
-        assert w.state("number", "tv_delay") == "4"
+        assert w.state("number", "tv_delay") == "3"
         assert int(w.state("sensor", "lag")) in (0, 1, 2)
 
     run(scenario, tmp_path, monkeypatch)
@@ -793,7 +797,7 @@ def test_calibration_on_the_clock_alone(tmp_path, monkeypatch):
         await w.until(lambda: w.messages and "affiche 7:45" in w.messages[-1])
         await w.do("button", "press", "calibrate")
         await w.until(lambda: "réglé" in w.messages[-1])
-        assert w.state("number", "tv_delay") == "16"
+        assert w.state("number", "tv_delay") == "15"
 
     run(scenario, tmp_path, monkeypatch)
 
@@ -854,6 +858,7 @@ def test_ambience_from_choice_to_end(tmp_path, monkeypatch):
 
 def test_ambience_places_teams_and_dominant_colours(tmp_path, monkeypatch):
     async def scenario(w):
+        w.manager.lights.roles.clear()
         await w.do("select", "select_option", "ambience", option="Les deux équipes")
         await pick(w)
         await w.until(lambda: fading(w, "g1") and color(w, "dead") != (5, 5, 5))
@@ -871,7 +876,7 @@ def test_ambience_places_teams_and_dominant_colours(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         setup=bulbs,
-        opponent_lights=["light.g2", "light.extra"],
+        old={"opponent_lights": ["light.g2", "light.extra"]},
     )
 
 
@@ -883,6 +888,151 @@ def test_one_globe_and_one_noma_show_both_teams(tmp_path, monkeypatch):
         assert "0029" in text(w, "g1") and color(w, "noma")[2] == 255
 
     run(scenario, tmp_path, monkeypatch, lights=["light.noma", "light.g1"])
+
+
+async def give(w, light, role):
+    entity = w.eid("select", f"lamp_light.{light}")
+    await w.hass.services.async_call(
+        "select", "select_option", {"entity_id": entity, "option": role}, blocking=True
+    )
+
+
+def test_a_colour_for_each_lamp(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        entity = w.hass.states.get(w.eid("select", "lamp_light.noma"))
+        assert entity.state == "Automatique"
+        assert not any("fondu" in option for option in entity.attributes["options"])
+        globe = w.hass.states.get(w.eid("select", "lamp_light.g1"))
+        assert "Adversaire : fondu" in globe.attributes["options"]
+
+        # Without a game, the lamp shows its new colour at once.
+        await give(w, "noma", "Mon équipe : couleur 2")
+        await w.until(lambda: color(w, "noma") == (0, 0, 255))
+        await give(w, "g1", "Adversaire : fondu")
+        await w.until(lambda: "0029" in text(w, "g1") and fading(w, "g1"))
+        await give(w, "g2", "Pas d'ambiance")
+        await w.until(lambda: looks(w)["light.g2"] == before["light.g2"])
+        assert fading(w, "g1") and color(w, "noma") == (0, 0, 255)
+        await w.do("button", "press", "test_ambience")
+        await w.until(lambda: w.manager.lights.ambient is None)
+        await settled(w)
+        assert looks(w) == before
+
+        # During a game, for whichever teams play.
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        await pick(w, away="BUF", home="MTL")
+        await w.until(lambda: fading(w, "g1") and color(w, "noma") == (0, 0, 255))
+        assert "00e6" in text(w, "g1") and looks(w)["light.g2"] == before["light.g2"]
+        w.calls.clear()
+        await give(w, "noma", "Blanc")
+        await w.until(lambda: color(w, "noma") == (255, 255, 255))
+        assert not w.scenes(), "the other lamps are left alone"
+        # A bulb with a scene engine can hold one colour too.
+        await give(w, "g1", "Mon équipe : couleur 1")
+        await w.until(lambda: color(w, "g1") == (255, 0, 0) and not fading(w, "g1"))
+        assert w.hass.states.get("light.g1").attributes["brightness"] == 90
+        during = looks(w)
+        w.nhl = [event("BUF", "MTL", ("0", "1"))]
+        await w.until(lambda: CODE in w.scenes())
+        await settled(w)
+        assert looks(w) == during
+
+        # Kept after a reload.
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        await w.hass.config_entries.async_reload(entry.entry_id)
+        await w.until(lambda: color(w, "noma") == (255, 255, 255))
+        assert w.state("select", "lamp_light.g1") == "Mon équipe : couleur 1"
+        await w.do("select", "select_option", "watching", option="Aucun")
+        await w.until(lambda: w.manager.lights.ambient is None)
+        await settled(w)
+        assert looks(w) == before
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_margin(tmp_path, monkeypatch):
+    async def scenario(w):
+        assert w.state("number", "margin") == "5"
+        w.plays = [play(1, ago=100)]
+        await pick(w, delay=1)
+        await w.do("number", "set_value", "margin", value=2)
+        w.plays.append(play(2, "Goal", team="MTL", points=1, score=(0, 1)))
+        began = asyncio.get_running_loop().time()
+        await w.until(w.scenes)
+        assert 2.6 < asyncio.get_running_loop().time() - began < 3.5
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_team_colours_changed_on_the_page(tmp_path, monkeypatch):
+    async def scenario(w):
+        def shown():
+            return [w.state("select", f"color_{n}") for n in (1, 2, 3)]
+
+        async def choose(place, name):
+            await w.do("select", "select_option", f"color_{place}", option=name)
+
+        before = looks(w)
+        assert w.state("select", "edited_team") == "Canadiens"
+        assert shown() == ["Rouge", "Bleu", "Blanc"]
+        # Shown at once without a game, then the lamps go back.
+        await w.do("select", "select_option", "edited_team", option="Steelers")
+        assert shown() == ["Or", "Blanc", "Aucune"]
+        await choose(1, "Mauve")
+        await w.until(lambda: color(w, "noma") == (128, 0, 255) and fading(w, "g1"))
+        assert "010e" in text(w, "g1")
+        await choose(3, "Vert")
+        assert shown() == ["Mauve", "Blanc", "Vert"]
+        await choose(2, "Aucune")
+        assert shown() == ["Mauve", "Vert", "Aucune"]
+        await w.do("button", "press", "test_ambience")
+        await w.until(lambda: w.manager.lights.ambient is None)
+        await settled(w)
+        assert looks(w) == before
+
+        # Used in a game, flash and ambience, once restarted too.
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        await w.hass.config_entries.async_reload(entry.entry_id)
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        await pick(w, league="nfl", away="PIT", home="CLE")
+        await w.do("select", "select_option", "side", option="Steelers")
+        assert w.state("select", "edited_team") == "Steelers"
+        assert shown() == ["Mauve", "Vert", "Aucune"]
+        await w.until(lambda: color(w, "noma") == (128, 0, 255))
+        w.calls.clear()
+        w.nfl = [event("PIT", "CLE", ("7", "0"))]
+        await w.until(lambda: any("010e" in c and c[6:8] == "01" for c in w.scenes()))
+        await settled(w)
+        await w.do("button", "press", "reset_colors")
+        assert shown() == ["Or", "Blanc", "Aucune"]
+        await w.until(lambda: color(w, "noma")[0] == 255)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_lamps_removed_from_the_form_lose_their_list(tmp_path, monkeypatch):
+    async def scenario(w):
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        w.manager.lights.roles.clear()  # no list per lamp before that version
+        assert w.manager.lights.role("light.g1") == "Adversaire : fondu"
+        assert w.manager.lights.role("light.noma") == "Automatique"
+        form = await w.hass.config_entries.options.async_init(entry.entry_id)
+        shown = form["data_schema"]({"field_goals": False})["lights"]
+        assert shown == ["light.noma", "light.g1"], "both old lists are kept"
+        await w.hass.config_entries.options.async_configure(
+            form["flow_id"], {"lights": ["light.noma"], "field_goals": False}
+        )
+        await w.hass.async_block_till_done()
+        assert w.eid("select", "lamp_light.g1") is None
+        assert w.eid("select", "lamp_light.noma")
+
+    run(
+        scenario,
+        tmp_path,
+        monkeypatch,
+        old={"lights": ["light.noma"], "opponent_lights": ["light.g1"]},
+    )
 
 
 def test_ambience_and_lights_changed_by_hand(tmp_path, monkeypatch):
@@ -1083,29 +1233,32 @@ def test_effect_codes():
 def test_ambience_colours():
     for team in TEAMS.values():
         for reported in ([], ["000000"], ["002d62", "c8102e"], ["bad"]):
-            palette = effects.ambience(team, reported)
+            palette = list(effects.look(team, reported).palette)
             assert effects.DARK not in palette
-            assert 1 <= len(effects.dominants(team, palette)) <= 2
+            assert 1 <= len(effects.look(team, reported).shades) <= 3
             code = effects.fade(palette, 1, 5000)
             assert (len(code) - 2) % 26 == 0 and len(code) <= 210
-    bengals = effects.dominants("Bengals", effects.ambience("Bengals", []))
-    assert bengals[0][0] == 255 and bengals[1] == (255, 255, 255)
+    bengals = effects.look("Bengals", []).shades
+    assert effects.to_rgb(bengals[0])[0] == 255 and bengals[1] == effects.WHITE
 
 
 def test_every_team_has_its_colours():
     for team in TEAMS.values():
-        palette = effects.ambience(team, [])
+        palette = effects.look(team, []).palette
         if team in ("Kings", "Raiders"):  # black and silver
-            assert palette == [effects.WHITE]
+            assert palette == (effects.WHITE,)
             continue
-        first, second = effects.dominants(team, palette)
-        assert first != second and first != (255, 255, 255), team
+        first, second = effects.look(team, []).shades[:2]
+        assert first != second and first != effects.WHITE, team
         hues = [color[0] for color in palette if color != effects.WHITE]
-        assert len(hues) == 1 or effects._hue_gap(*hues) >= 20, team
+        assert len(hues) == 1 or colors.hue_gap(*hues) >= 20, team
+        assert len({colors.name_of(c) for c in palette}) == len(palette), team
     # A team we do not know uses what ESPN says, twins and black left out.
-    assert len(effects.ambience("?", ["2f95dd", "4b92db"])) == 2
-    assert len(effects.ambience("?", ["04407f", "c60c30"])) == 3
-    assert effects.ambience("?", ["000000"]) == [effects.WHITE]
+    assert len(effects.look("?", ["2f95dd", "4b92db"]).palette) == 2
+    assert len(effects.look("?", ["04407f", "c60c30"]).palette) == 3
+    assert effects.look("?", ["000000"]).palette == (effects.WHITE,)
+    for name, pick in colors.PICKS.items():
+        assert colors.name_of(pick) == name
 
 
 def test_long_play_by_play_is_read_to_its_end(tmp_path, monkeypatch):

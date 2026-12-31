@@ -5,7 +5,7 @@ from __future__ import annotations
 import colorsys
 from dataclasses import dataclass
 
-from .colors import COLORS
+from .colors import COLORS, WHITE, hue_gap
 from .const import EFFECT_CALM, EFFECT_GOAL_LIGHT, EFFECT_PARTY
 
 # The ambiance captured from the owner's bulb, kept byte for byte.
@@ -15,7 +15,6 @@ CANADIENS_CODE = (
 
 SPEED = 70
 CALM_SPEED = 40
-WHITE = "white"  # the bulb's real white LEDs
 DARK = "dark"
 
 RGB = tuple[int, int, int]
@@ -41,7 +40,8 @@ def _unit(color, speed: int, calm: bool) -> str:
     return f"{head}{hue:04x}{saturation:04x}03e800000000"
 
 
-def _to_rgb(color) -> RGB:
+def to_rgb(color) -> RGB:
+    """Return a palette colour as red, green and blue."""
     if color == WHITE:
         return (255, 255, 255)
     r, g, b = colorsys.hsv_to_rgb(color[0] / 360, color[1] / 1000, 1)
@@ -53,11 +53,6 @@ OWN_COLORS = {
     "Canadiens": [(240, 1000), WHITE, (0, 1000)],
     "Bengals": [(18, 1000), DARK, WHITE, DARK],
 }
-
-
-def _hue_gap(one: int, other: int) -> int:
-    gap = abs(one - other) % 360
-    return min(gap, 360 - gap)
 
 
 def team_colors(name: str, reported: list[str]) -> list:
@@ -81,7 +76,7 @@ def team_colors(name: str, reported: list[str]) -> list:
                 degrees = 0  # and crimson would look pink
             color = (degrees, max(850, round(saturation * 1000)))
             # Two shades of one colour look the same on a bulb.
-            if all(_hue_gap(color[0], other[0]) >= 20 for other in bright):
+            if all(hue_gap(color[0], other[0]) >= 20 for other in bright):
                 bright.append(color)
     bright.append(WHITE)
     if dark or len(bright) == 1:
@@ -89,48 +84,61 @@ def team_colors(name: str, reported: list[str]) -> list:
     return bright
 
 
-def build(name: str, mood: str, reported: list[str]) -> Effect:
-    """Return the effect for a team and mood."""
+def _own_flash(name: str, reported: list[str], custom: list) -> list:
+    """Return colours picked by hand, dark in between where the team had it."""
+    if len(custom) == 1 or DARK in team_colors(name, reported):
+        return [item for color in custom for item in (color, DARK)]
+    return list(custom)
+
+
+def build(
+    name: str, mood: str, reported: list[str], custom: list | None = None
+) -> Effect:
+    """Return the effect for a team and mood; custom colours win."""
     calm = mood == EFFECT_CALM
     if mood == EFFECT_GOAL_LIGHT:
         palette = [(0, 1000), DARK]
     elif mood == EFFECT_PARTY:
         palette = [(300, 1000), (60, 1000), (180, 1000), (120, 1000)]
+    elif custom:
+        palette = _own_flash(name, reported, custom)
     else:
         palette = team_colors(name, reported)
-    if name == "Canadiens" and mood not in (
-        EFFECT_CALM,
-        EFFECT_GOAL_LIGHT,
-        EFFECT_PARTY,
-    ):
+    special = calm or mood in (EFFECT_GOAL_LIGHT, EFFECT_PARTY)
+    if name == "Canadiens" and not special and not custom:
         code = CANADIENS_CODE
     else:
         speed = CALM_SPEED if calm else SPEED
         code = "0c" + "".join(_unit(color, speed, calm) for color in palette)
     return Effect(
         code=code,
-        colors=[_to_rgb(color) for color in palette if color != DARK],
+        colors=[to_rgb(color) for color in palette if color != DARK],
         step=1.0 if calm else 0.25,
         blackout=not calm,
     )
 
 
-def ambience(name: str, reported: list[str]) -> list:
-    """Return the team's colours a bulb can show, in fading order."""
-    return [color for color in team_colors(name, reported) if color != DARK]
+@dataclass(frozen=True)
+class Look:
+    """A team's colours: the order they fade in, and main one first."""
+
+    palette: tuple
+    shades: tuple
 
 
-def dominants(name: str, palette: list) -> list[RGB]:
-    """Return the two main colours; white only when there is no second one."""
+def look(name: str, reported: list[str], custom: list | None = None) -> Look:
+    """Return the colours a bulb can show for a team; custom ones win."""
+    if custom:
+        return Look(tuple(custom), tuple(custom))
+    palette = [color for color in team_colors(name, reported) if color != DARK]
     vivid = [color for color in palette if color != WHITE]
     if name == "Canadiens":
         vivid.reverse()  # red first, for a single bulb
-    if len(vivid) < 2 and WHITE in palette:
-        vivid.append(WHITE)
-    return [_to_rgb(color) for color in vivid[:2]]
+    shades = [*vivid, WHITE] if WHITE in palette else vivid
+    return Look(tuple(palette), tuple(shades))
 
 
-def fade(palette: list, speed: int, level: int) -> str:
+def fade(palette, speed: int, level: int) -> str:
     """Return a scene fading through the colours at a 0-1000 brightness."""
     head = f"{speed:02x}{speed:02x}02"  # 02 is Tuya's gradient mode
     level = max(10, min(1000, level))
@@ -144,7 +152,7 @@ def fade(palette: list, speed: int, level: int) -> str:
 
 
 AMBER = (38, 1000)
-AMBER_RGB = _to_rgb(AMBER)
+AMBER_RGB = to_rgb(AMBER)
 
 
 def amber(level: int) -> str:

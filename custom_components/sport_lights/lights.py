@@ -19,8 +19,18 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.state import async_reproduce_state
 from homeassistant.helpers.storage import Store
 
-from .const import CONF_LIGHTS, CONF_OPPONENT_LIGHTS, DOMAIN, FLASH_SECONDS
-from .effects import AMBER_RGB, Effect, amber, dominants, fade
+from .const import (
+    CONF_LIGHTS,
+    CONF_OPPONENT_LIGHTS,
+    DOMAIN,
+    FADES,
+    FIXED,
+    FLASH_SECONDS,
+    ROLE_AUTO,
+    ROLE_NONE,
+    ROLE_WHITE,
+)
+from .effects import AMBER_RGB, Effect, Look, amber, fade, to_rgb
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,8 +61,8 @@ class Lights:
         self.config = config
         self.lock = asyncio.Lock()
         self.ambient: Saved | None = None
-        self._painted: set[str] = set()
-        self._scheme: tuple | None = None
+        self.roles: dict[str, str] = {}
+        self._painted: dict[str, tuple] = {}
         self._goal = asyncio.Event()
         self._store: Store[dict] = Store(hass, 1, f"{DOMAIN}.ambience")
 
@@ -145,7 +155,7 @@ class Lights:
             finally:
                 await self._put_back(saved, scenes)
         message = f"{team} : {len(saved.states)} ampoule(s)."
-        if any(self._can_fade(light) for light in colors):
+        if any(self.can_fade(light) for light in colors):
             message += " Tuya Local se prépare encore, réessaie dans une minute."
         return message
 
@@ -273,38 +283,128 @@ class Lights:
 
     # Ambience
 
-    def _ambience_sides(self, bulbs: list[str], fading: set[str]) -> dict:
-        """Give each bulb its side and its rank among that side's like bulbs."""
-        chosen = set(self._expand(self.config.get(CONF_OPPONENT_LIGHTS) or []))
-        both = len(self._scheme[0]) == 2
-        result: dict[str, tuple[int, int]] = {}
+    def bulbs(self) -> list[str]:
+        """Return the lamps that can be given a colour."""
+        return self._bulbs()
+
+    def roles_for(self, light: str) -> list[str]:
+        """Return what a lamp can be asked to show."""
+        fades = list(FADES) if self.can_fade(light) else []
+        mine, theirs = list(FIXED)[:3], list(FIXED)[3:]
+        return [
+            ROLE_AUTO,
+            *fades[:1],
+            *mine,
+            *fades[1:],
+            *theirs,
+            ROLE_WHITE,
+            ROLE_NONE,
+        ]
+
+    def role(self, light: str) -> str:
+        """Return what a lamp was asked to show."""
+        if light in self.roles:
+            return self.roles[light]
+        # Lamps set aside for the opponent in the form, before version 2.1.
+        if light in self._expand(self.config.get(CONF_OPPONENT_LIGHTS) or []):
+            fade_role, fixed = list(FADES)[1], list(FIXED)[3]
+            return fade_role if self.can_fade(light) else fixed
+        return ROLE_AUTO
+
+    def _targets(self, sides: list[Look], both: bool, speed: int) -> dict:
+        """Say what each lamp shows: a palette to fade, one colour, or None.
+
+        sides holds the looks of one's own team and of the opponent.
+        """
+        bulbs = self._bulbs()
+        fading = {light for light in bulbs if self.can_fade(light)}
+        result: dict[str, tuple | None] = {}
         ranks: dict[tuple[bool, int], int] = {}
+        place = 0
+        # Once a lamp is set aside for the opponent, the others are one's own.
+        theirs = {role for role, side in FADES.items() if side}
+        theirs |= {role for role, (side, _) in FIXED.items() if side}
+        if any(self.role(light) in theirs for light in bulbs):
+            both = False
         # Bulbs that fade first, so both teams show with one of each kind.
-        for i, light in enumerate(sorted(bulbs, key=lambda b: b not in fading)):
-            side = 0
-            if both:
-                side = int(light in chosen) if chosen else i % 2
-            kind = (light in fading, side)
-            result[light] = (side, ranks.get(kind, 0))
-            ranks[kind] = result[light][1] + 1
+        for light in sorted(bulbs, key=lambda b: b not in fading):
+            role = self.role(light)
+            if role == ROLE_NONE:
+                result[light] = None
+                continue
+            if role == ROLE_WHITE:
+                result[light] = ("fixed", (255, 255, 255))
+                continue
+            if role in FIXED:
+                side, rank = FIXED[role]
+                fades = False
+            elif role in FADES:
+                side, rank, fades = FADES[role], 0, light in fading
+            else:
+                side, fades = place % 2 if both else 0, light in fading
+                place += 1
+                rank = ranks.get((fades, side), 0)
+                ranks[fades, side] = rank + 1
+            side_look = sides[side]
+            if fades and len(side_look.palette) > 1:
+                result[light] = ("fade", side_look.palette, speed)
+            else:
+                shades = side_look.shades
+                if role == ROLE_AUTO:
+                    shades = shades[:2]  # the two main ones
+                result[light] = ("fixed", to_rgb(shades[rank % len(shades)]))
         return result
 
-    async def paint(self, sides: list, speed: int) -> bool:
+    async def paint(self, sides: list[Look], both: bool, speed: int) -> bool:
         """Colour the bulbs once each, so a change made by hand is kept.
 
-        sides holds one or two (team name, palette). Returns whether any bulb
-        shows the ambience.
+        Returns whether any bulb shows the ambience.
         """
         async with self.lock:
-            await self._paint((sides, speed))
+            targets = self._targets(sides, both, speed)
+            await self._release([b for b, target in targets.items() if target is None])
+            await self._paint(targets)
         return bool(self._painted)
 
-    async def _paint(self, scheme: tuple) -> None:
-        if scheme != self._scheme:
-            self._scheme = scheme
-            self._painted.clear()
-        bulbs = self._bulbs()
-        now = self._capture([light for light in bulbs if light not in self._painted])
+    async def _release(self, lights: list[str]) -> None:
+        """Give back bulbs that no longer take part."""
+        held = self.ambient.states if self.ambient else {}
+        saved = Saved()
+        for light in lights:
+            if light in held and self._painted.pop(light, None):
+                saved.states[light] = held.pop(light)
+                if light in self.ambient.codes:
+                    saved.codes[light] = self.ambient.codes.pop(light)
+                    saved.before[light] = self.ambient.before.pop(light)
+        if saved.states:
+            await self._remember()
+            await self._restore(saved, self._playing(saved.states))
+
+    def _playing(self, lights) -> list[str]:
+        """Return the bulbs playing a scene right now."""
+        states = {light: self.hass.states.get(light) for light in lights}
+        return [
+            b for b, s in states.items() if s and s.attributes.get("effect") == SCENE
+        ]
+
+    async def _remember(self) -> None:
+        """Keep on disk how the bulbs were, in case the power goes out."""
+        await self._store.async_save(
+            {
+                "states": [s.as_dict() for s in self.ambient.states.values()],
+                "codes": self.ambient.codes,
+                "before": self.ambient.before,
+            }
+        )
+
+    async def _paint(self, targets: dict[str, tuple | None]) -> None:
+        now = self._capture(
+            [
+                light
+                for light, target in targets.items()
+                if target and self._painted.get(light) != target
+            ]
+        )
         if not now.states:
             return
         if self.ambient is None:
@@ -316,47 +416,41 @@ class Lights:
                 self.ambient.codes[light] = now.codes[light]
                 self.ambient.before[light] = now.before[light]
         if fresh:
-            await self._store.async_save(
-                {
-                    "states": [s.as_dict() for s in self.ambient.states.values()],
-                    "codes": self.ambient.codes,
-                    "before": self.ambient.before,
-                }
-            )
-        self._painted.update(now.states)
-        # Bulbs with their own scene engine fade; the others hold one colour.
-        fading = {light for light in bulbs if self._can_fade(light)}
-        ranks = self._ambience_sides(bulbs, fading)
-        sides, speed = scheme
-        leaving = [
-            light
-            for light, state in now.states.items()
-            if state.attributes.get("effect") == SCENE
-            and (light not in now.codes or len(sides[ranks[light][0]][1]) < 2)
-        ]
-        if leaving:
+            await self._remember()
+        fixed = {}
+        calls = []
+        for light, state in now.states.items():
+            self._painted[light] = targets[light]
+            kind, value, *speed = targets[light]
+            level = _level(self.ambient.states[light])
+            if kind == "fade" and light in now.codes:
+                code = fade(value, speed[0], level)
+                calls.append(self._play_scene(light, now.codes[light], code))
+                continue
+            if kind == "fade":  # its scene entity is not ready
+                value = to_rgb(value[0])
+            data = {ATTR_ENTITY_ID: light, "rgb_color": list(value)}
+            if state.state != STATE_ON:
+                data["brightness_pct"] = DEFAULT_BRIGHTNESS
+            fixed[light] = data
+        await asyncio.gather(*calls, self._hold(fixed))
+
+    async def _hold(self, wanted: dict[str, dict]) -> None:
+        """Give bulbs one colour each."""
+        if leaving := self._playing(wanted):
             # Tuya Local only leaves a scene for a colour by way of off.
             await self.call("light", "turn_off", {ATTR_ENTITY_ID: leaving})
             await asyncio.sleep(1)
-        calls = []
-        for light, state in now.states.items():
-            side, rank = ranks[light]
-            team, palette = sides[side]
-            if light in now.codes and len(palette) > 1:
-                code = fade(palette, speed, _level(self.ambient.states[light]))
-                calls.append(self._play_scene(light, now.codes[light], code))
-                continue
-            colors = dominants(team, palette)
-            data = {
-                ATTR_ENTITY_ID: light,
-                "rgb_color": list(colors[rank % len(colors)]),
-            }
-            if state.state != STATE_ON:
-                data["brightness_pct"] = DEFAULT_BRIGHTNESS
-            calls.append(self.call("light", "turn_on", data))
-        await asyncio.gather(*calls)
+        for light in leaving:
+            brightness = self.ambient.states[light].attributes.get("brightness")
+            wanted[light]["brightness"] = brightness or 128
+            wanted[light].pop("brightness_pct", None)
+        await asyncio.gather(
+            *(self.call("light", "turn_on", data) for data in wanted.values())
+        )
 
-    def _can_fade(self, light: str) -> bool:
+    def can_fade(self, light: str) -> bool:
+        """Return whether a lamp has a scene engine of its own."""
         state = self.hass.states.get(light)
         if state and SCENE in (state.attributes.get("effect_list") or []):
             return True
@@ -370,16 +464,14 @@ class Lights:
         """Put the bulbs back as they were before the ambience."""
         async with self.lock:
             self._painted.clear()
-            self._scheme = None
             if self.ambient is None:
                 return
-            playing = []
+            playing = self._playing(self.ambient.states)
             for light in list(self.ambient.states):
                 state = self.hass.states.get(light)
                 if state and state.state == STATE_OFF:
                     del self.ambient.states[light]  # turned off by hand: stays off
-                elif state and state.attributes.get("effect") == SCENE:
-                    playing.append(light)
+                    playing = [other for other in playing if other != light]
             if self.ambient.states:
                 await self._restore(self.ambient, playing)
             self.ambient = None

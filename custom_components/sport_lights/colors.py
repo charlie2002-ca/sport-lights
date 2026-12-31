@@ -70,3 +70,39 @@ COLORS = {
     "Titans": ("4495d2", "001532"),
     "Vikings": ("4f2683", "ffc62f"),
 }
+
+WHITE = "white"  # a bulb's real white LEDs
+NO_COLOR = "Aucune"
+
+# What can be picked for a team, as (hue, saturation out of 1000).
+PICKS = {
+    "Rouge": (0, 1000),
+    "Orange": (18, 1000),
+    "Orange doré": (32, 1000),
+    "Or": (42, 900),
+    "Jaune": (55, 1000),
+    "Vert lime": (90, 1000),
+    "Vert": (120, 1000),
+    "Vert émeraude": (155, 1000),
+    "Turquoise": (182, 1000),
+    "Bleu pâle": (203, 700),
+    "Bleu royal": (222, 1000),
+    "Bleu": (240, 1000),
+    "Mauve": (270, 1000),
+    "Rose": (320, 1000),
+    "Blanc": WHITE,
+}
+
+
+def hue_gap(one: int, other: int) -> int:
+    """Return how far apart two hues are around the wheel."""
+    gap = abs(one - other) % 360
+    return min(gap, 360 - gap)
+
+
+def name_of(color) -> str:
+    """Return the closest pick to a colour."""
+    if color == WHITE:
+        return "Blanc"
+    vivid = {name: pick for name, pick in PICKS.items() if pick != WHITE}
+    return min(vivid, key=lambda name: hue_gap(vivid[name][0], color[0]))

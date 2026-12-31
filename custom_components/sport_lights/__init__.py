@@ -23,7 +23,7 @@ type SportLightsEntry = ConfigEntry[SportLights]
 async def async_setup_entry(hass: HomeAssistant, entry: SportLightsEntry) -> bool:
     """Set up from the form."""
     manager = entry.runtime_data = SportLights(hass, entry)
-    await manager.lights.load()
+    await manager.load()
     _forget_old_entities(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(async_at_started(hass, manager.start))

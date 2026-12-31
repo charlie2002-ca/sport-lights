@@ -31,20 +31,43 @@ Tout revient comme avant après la fin du match.
 
 Au football, le flash part aux touchés. Une option du formulaire ajoute les placements.
 
+## Choisir la couleur de chaque lampe
+
+Sur la page de Sport Lights, section **Configuration**, chaque lampe a sa liste **Lampe : (son nom)**. La lampe change tout de suite pour te montrer le résultat, même sans match.
+
+| Choix | Ce que la lampe montre |
+| --- | --- |
+| **Automatique** | Sport Lights répartit les couleurs. Dès qu'une lampe est donnée à l'adversaire, les automatiques restent à ton équipe. |
+| **Mon équipe : fondu** | Toutes les couleurs de ton équipe, lentement (Globe seulement). |
+| **Mon équipe : couleur 1**, **2** ou **3** | Une couleur fixe. Pour le Canadien : rouge, bleu, blanc. |
+| **Adversaire : …** | La même chose, aux couleurs de l'autre équipe. |
+| **Blanc** | Blanc fixe. |
+| **Pas d'ambiance** | La lampe reste comme elle est, mais flashe quand même aux buts. |
+
+Les choix suivent les équipes de chaque match. En « Neutre », « Mon équipe » veut dire l'équipe en visite.
+
+## Changer les couleurs d'une équipe
+
+Dans la même section, les listes **Couleurs d'équipe** :
+
+1. Choisis l'équipe. Celle pour qui tu prends est déjà là pendant un match.
+2. Choisis jusqu'à trois couleurs. Elles servent au flash et à l'ambiance.
+3. **Remettre celles d'origine** annule tes changements pour cette équipe.
+
 ## Rester synchro avec la télé
 
-ESPN donne l'heure réelle de chaque jeu. La lumière part à cette heure-là, plus ton **Délai télé**.
+ESPN donne l'heure réelle de chaque jeu. La lumière part à cette heure-là, plus ton **Délai télé** et ta **Marge de sécurité** (5 secondes au départ). La marge évite qu'une lumière dévoile un but quand la calibration est un peu serrée.
 
 1. Pendant le match, pèse sur **Calibrer**.
 2. Ton téléphone te dit quoi surveiller à la télé, par exemple « quand ta télé affiche 13:30 ». Pèse encore à ce moment-là.
 3. Si ça décale en cours de match, corrige avec **Délai −5 s** et **Délai +5 s**, ou recommence la calibration.
 
-**Retard d'ESPN** montre combien de secondes ESPN prend pour inscrire un jeu. S'il dépasse ton délai télé, les lumières arrivent en retard.
+**Retard d'ESPN** montre combien de secondes ESPN prend pour inscrire un jeu. S'il dépasse ton délai et ta marge, les lumières arrivent en retard.
 
 ## Bon à savoir
 
 - **Test but**, **Test punition** et **Test ambiance** marchent sans match.
-- Pour changer tes lumières ou placer celles de l'adversaire : Appareils et services > Sport Lights > **Configurer**.
+- Pour ajouter ou enlever des lumières : Appareils et services > Sport Lights > **Configurer**.
 - Les ampoules Tuya (Globe) ajoutées avec Tuya Local jouent les effets elles-mêmes : le flash est fluide et l'ambiance fait un fondu lent. L'intégration active toute seule leur entité « Scene ». Les autres ampoules (NOMA) changent de couleur par commandes, et chacune garde une couleur dominante pendant l'ambiance.
 - Les données viennent des pages publiques d'ESPN, qui ne sont pas documentées et peuvent changer.
 - **Les flashs peuvent déclencher une crise chez une personne photosensible.** Choisis Tranquille au besoin.

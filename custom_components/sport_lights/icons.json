@@ -12,6 +12,21 @@
       },
       "ambience": {
         "default": "mdi:palette"
+      },
+      "lamp": {
+        "default": "mdi:lightbulb"
+      },
+      "edited_team": {
+        "default": "mdi:tshirt-crew"
+      },
+      "color_1": {
+        "default": "mdi:format-color-fill"
+      },
+      "color_2": {
+        "default": "mdi:format-color-fill"
+      },
+      "color_3": {
+        "default": "mdi:format-color-fill"
       }
     },
     "number": {
@@ -20,6 +35,9 @@
       },
       "fade_speed": {
         "default": "mdi:speedometer-slow"
+      },
+      "margin": {
+        "default": "mdi:shield-half-full"
       }
     },
     "button": {
@@ -40,6 +58,9 @@
       },
       "test_ambience": {
         "default": "mdi:lightbulb-group"
+      },
+      "reset_colors": {
+        "default": "mdi:restore"
       }
     },
     "sensor": {

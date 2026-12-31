@@ -16,16 +16,15 @@ from .const import (
 
 def _schema(current: dict) -> vol.Schema:
     phone = current.get(CONF_PHONE)
+    # Before version 2.1, the opponent's lamps had a list of their own.
+    lamps = [
+        *current.get(CONF_LIGHTS, []),
+        *(current.get(CONF_OPPONENT_LIGHTS) or []),
+    ]
     return vol.Schema(
         {
             vol.Required(
-                CONF_LIGHTS, default=current.get(CONF_LIGHTS, vol.UNDEFINED)
-            ): selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="light", multiple=True)
-            ),
-            vol.Optional(
-                CONF_OPPONENT_LIGHTS,
-                description={"suggested_value": current.get(CONF_OPPONENT_LIGHTS)},
+                CONF_LIGHTS, default=list(dict.fromkeys(lamps)) or vol.UNDEFINED
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="light", multiple=True)
             ),

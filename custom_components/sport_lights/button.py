@@ -16,6 +16,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
             GoalTestButton(entry, "test"),
             PenaltyTestButton(entry, "test_penalty"),
             AmbienceTestButton(entry, "test_ambience"),
+            ResetColorsButton(entry, "reset_colors"),
         ]
     )
 
@@ -67,3 +68,12 @@ class ShiftButton(SportLightsEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         self.manager.shift(self._seconds)
+
+
+class ResetColorsButton(SportLightsEntity, ButtonEntity):
+    """Give the edited team its own colours back."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    async def async_press(self) -> None:
+        await self.manager.reset_colors()

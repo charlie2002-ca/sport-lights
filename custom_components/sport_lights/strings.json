@@ -7,13 +7,11 @@
         "data": {
           "lights": "Lights",
           "phone": "Phone to notify",
-          "field_goals": "Also flash for football field goals",
-          "opponent_lights": "Opponent's lamps (ambience)"
+          "field_goals": "Also flash for football field goals"
         },
         "data_description": {
           "lights": "Bulbs or groups. For Globe bulbs, pick the Tuya Local ones.",
-          "phone": "Used by calibration and tests.",
-          "opponent_lights": "Optional. With the \"Les deux équipes\" ambience, these show the opponent's colours and the others your team's. Empty: every other lamp."
+          "phone": "Used by calibration and tests."
         }
       }
     },
@@ -32,13 +30,11 @@
         "data": {
           "lights": "Lights",
           "phone": "Phone to notify",
-          "field_goals": "Also flash for football field goals",
-          "opponent_lights": "Opponent's lamps (ambience)"
+          "field_goals": "Also flash for football field goals"
         },
         "data_description": {
           "lights": "Bulbs or groups. For Globe bulbs, pick the Tuya Local ones.",
-          "phone": "Used by calibration and tests.",
-          "opponent_lights": "Optional. With the \"Les deux équipes\" ambience, these show the opponent's colours and the others your team's. Empty: every other lamp."
+          "phone": "Used by calibration and tests."
         }
       }
     },
@@ -59,6 +55,21 @@
       },
       "ambience": {
         "name": "Ambience"
+      },
+      "lamp": {
+        "name": "Lamp: {lamp}"
+      },
+      "edited_team": {
+        "name": "Team colours: team"
+      },
+      "color_1": {
+        "name": "Team colours: colour 1"
+      },
+      "color_2": {
+        "name": "Team colours: colour 2"
+      },
+      "color_3": {
+        "name": "Team colours: colour 3"
       }
     },
     "number": {
@@ -67,6 +78,9 @@
       },
       "fade_speed": {
         "name": "Fade speed"
+      },
+      "margin": {
+        "name": "Safety margin"
       }
     },
     "button": {
@@ -87,6 +101,9 @@
       },
       "test_ambience": {
         "name": "Test ambience"
+      },
+      "reset_colors": {
+        "name": "Team colours: reset"
       }
     },
     "sensor": {

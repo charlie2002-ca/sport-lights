@@ -15,9 +15,11 @@ from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import espn
+from .colors import NO_COLOR, PICKS, WHITE, name_of
 from .const import (
     AMBIENCE_BOTH,
     AMBIENCE_NONE,
@@ -25,14 +27,16 @@ from .const import (
     CONF_PHONE,
     DEFAULT_DELAY,
     DEFAULT_FADE_SPEED,
+    DEFAULT_MARGIN,
     DEFAULT_TEAMS,
+    DOMAIN,
     EFFECT_TEAM,
     MAX_DELAY,
     NEUTRAL,
     NO_GAME,
     PENALTY_SECONDS,
 )
-from .effects import ambience, build
+from .effects import Look, build, look
 from .lights import Lights
 
 _LOGGER = logging.getLogger(__name__)
@@ -45,6 +49,7 @@ LIST_POLL = 1800
 SOON = timedelta(minutes=10)
 STALE = timedelta(minutes=3)
 PREVIEW_SECONDS = 30
+DEMO_TEAMS = ("Bruins", "Canadiens")  # the opponent, to try colours without a game
 CALIBRATION_TIMEOUT = 180
 CLOCK_FALLBACK = 60
 DEFAULT_LAG = 15  # seconds ESPN takes, until measured
@@ -92,7 +97,11 @@ class SportLights:
         self.opponent_goals = False
         self.penalty_light = True
         self.delay = DEFAULT_DELAY
+        self.margin = DEFAULT_MARGIN
         self.fade_speed = DEFAULT_FADE_SPEED
+        self.editing = DEFAULT_TEAMS[0]  # the team whose colours are being picked
+        self._custom: dict[str, list] = {}  # team -> colours picked by hand
+        self._custom_store: Store[dict] = Store(hass, 1, f"{DOMAIN}.colors")
         # What ESPN says
         self.games: list[espn.Game] = []
         self.reachable = True
@@ -114,6 +123,7 @@ class SportLights:
         self._events: set[asyncio.Task] = set()
         self._ending: asyncio.Task | None = None
         self._preview: asyncio.Task | None = None
+        self._preview_until = 0.0
         self._calibration: asyncio.Task | None = None
         self._poll_lock = asyncio.Lock()
         self._pressed = asyncio.Event()
@@ -189,12 +199,23 @@ class SportLights:
         return f"Commence à {local.hour} h {local:%M}"
 
     @property
+    def _behind(self) -> timedelta:
+        """Return how long after a play its light goes on."""
+        return timedelta(seconds=self.delay + self.margin)
+
+    @property
     def _mine(self) -> espn.Team | None:
         """Return the team cheered for; None when neutral."""
         teams = self.game.teams if self.game else ()
         return next((team for team in teams if team.short == self.side), None)
 
     # Life cycle
+
+    async def load(self) -> None:
+        """Recall what is kept on disk."""
+        await self.lights.load()
+        for team, colors in (await self._custom_store.async_load() or {}).items():
+            self._custom[team] = [c if c == WHITE else tuple(c) for c in colors]
 
     @callback
     def start(self, _hass: HomeAssistant) -> None:
@@ -266,6 +287,7 @@ class SportLights:
     def choose_side(self, side: str) -> None:
         """Cheer for a team, or for the show."""
         self.side = side
+        self._edit_mine()
         self._changed()
         self.refresh_ambience()
 
@@ -278,6 +300,7 @@ class SportLights:
         self._resume = back
         self._take(game)
         self.side = back.side if back else self._favourite(game)
+        self._edit_mine()
         self.reachable = True
         if self._timer:
             self._timer()
@@ -288,6 +311,10 @@ class SportLights:
             self._spawn(self.poll(), "game")
         elif self._started:
             self._spawn(self._list_games(), "games")
+
+    def _edit_mine(self) -> None:
+        if mine := self._mine:
+            self.editing = mine.name
 
     def _take(self, game: espn.Game | None) -> None:
         """Start afresh with a game; its score so far is no news."""
@@ -345,6 +372,7 @@ class SportLights:
                 if back:
                     self._resume = None
                     self._take(new)
+                    self._edit_mine()
                     self.refresh_ambience()
                 else:
                     self.game = new
@@ -390,7 +418,7 @@ class SportLights:
 
     async def _after_game(self) -> None:
         """Once the TV shows the end, put everything away."""
-        await asyncio.sleep(self.delay + 2)
+        await asyncio.sleep(self._behind.total_seconds() + 2)
         if self.game and self.game.state == "post":
             self._ending = None  # letting go of the game cancels it, and this is it
             self._follow(None)
@@ -420,7 +448,7 @@ class SportLights:
             scorer = self._scorer(play, score_before)
             score_before = play.score
             # Joining midway: only what the TV has yet to show is news.
-            if first and at + timedelta(seconds=self.delay) <= now:
+            if first and at + self._behind <= now:
                 if scorer:
                     self._known.add(f"goal {play.id}")
                 if play.penalty:
@@ -533,7 +561,7 @@ class SportLights:
         The moment and the delay may both be corrected while waiting.
         """
         while True:
-            due = moment() + timedelta(seconds=self.delay)
+            due = moment() + self._behind
             left = (due - dt_util.utcnow()).total_seconds()
             if left <= 0:
                 break
@@ -555,7 +583,8 @@ class SportLights:
                 await self._flash(team)
 
     async def _flash(self, team: espn.Team) -> str:
-        effect = build(team.name, self.effect, team.colors)
+        custom = self._custom.get(team.name)
+        effect = build(team.name, self.effect, team.colors, custom)
         return await self.lights.flash(team.short, effect)
 
     @callback
@@ -573,18 +602,25 @@ class SportLights:
 
     # Ambience
 
-    def _sides(self) -> list[tuple[str, list]]:
-        """Return the teams whose colours to show, with their palettes."""
+    def _look(self, name: str, reported: list[str]) -> Look:
+        return look(name, reported, self._custom.get(name))
+
+    def _sides(self) -> tuple[list[Look], bool]:
+        """Return the looks of one's own team and of the opponent.
+
+        Also tell whether lamps left on automatic show both.
+        """
         if self.game is None:
-            name = DEFAULT_TEAMS[0]
-            return [(name, ambience(name, []))]
+            first = self.editing
+            other = next(name for name in DEMO_TEAMS if name != first)
+            both = self.ambience == AMBIENCE_BOTH
+            return [self._look(name, []) for name in (first, other)], both
         mine = self._mine
         teams = list(self.game.teams)
         if mine:
             teams.sort(key=lambda team: team.id != mine.id)
-            if self.ambience != AMBIENCE_BOTH:
-                teams = teams[:1]
-        return [(team.name, ambience(team.name, team.colors)) for team in teams]
+        both = mine is None or self.ambience == AMBIENCE_BOTH
+        return [self._look(team.name, team.colors) for team in teams], both
 
     @callback
     def refresh_ambience(self) -> None:
@@ -596,7 +632,7 @@ class SportLights:
             return
         previewing = self._preview is not None and not self._preview.done()
         if previewing or (self.ambience != AMBIENCE_NONE and self.game):
-            await self.lights.paint(self._sides(), self.fade_speed)
+            await self.lights.paint(*self._sides(), self.fade_speed)
         elif self.ambience == AMBIENCE_NONE or not self._resume:
             await self.lights.end()
 
@@ -607,8 +643,9 @@ class SportLights:
         if self.game:
             message = await self._flash(self._mine or self.game.home)
         else:
-            name = DEFAULT_TEAMS[0]
-            message = await self.lights.flash(name, build(name, self.effect, []))
+            name = self.editing
+            effect = build(name, self.effect, [], self._custom.get(name))
+            message = await self.lights.flash(name, effect)
         await self.notify("Test but", message)
 
     async def test_penalty(self) -> None:
@@ -623,19 +660,78 @@ class SportLights:
         elif self.game and self.ambience != AMBIENCE_NONE:
             await self.notify("Test ambiance", "Elle est déjà allumée.")
         else:
-            self._preview = self._spawn(self._show_ambience(), "preview")
+            self._start_preview(announce=True)
 
-    async def _show_ambience(self) -> None:
+    @callback
+    def choose_role(self, light: str, role: str) -> None:
+        """Change what a lamp shows, and show it at once."""
+        self.lights.roles[light] = role
+        self._show_choice()
+
+    @callback
+    def _show_choice(self) -> None:
+        """Show a colour just picked, for a while if no game is on."""
+        self._changed()
+        showing = self.game and self.ambience != AMBIENCE_NONE
+        if not showing and (self._preview is None or self._preview.done()):
+            self._start_preview(announce=False)
+            return
+        self._preview_until = self.hass.loop.time() + PREVIEW_SECONDS
+        self.refresh_ambience()
+
+    @callback
+    def _start_preview(self, *, announce: bool) -> None:
+        self._preview_until = self.hass.loop.time() + PREVIEW_SECONDS
+        self._preview = self._spawn(self._show_ambience(announce), "preview")
+
+    async def _show_ambience(self, announce: bool) -> None:
         try:
-            shown = await self.lights.paint(self._sides(), self.fade_speed)
+            shown = await self.lights.paint(*self._sides(), self.fade_speed)
             message = "Aucune lumière disponible."
             if shown:
                 message = f"{PREVIEW_SECONDS} secondes. Pèse encore pour arrêter."
-            await self.notify("Test ambiance", message)
-            await asyncio.sleep(PREVIEW_SECONDS)
+            if announce:
+                await self.notify("Test ambiance", message)
+            # Each lamp changed meanwhile pushes the end back.
+            while (left := self._preview_until - self.hass.loop.time()) > 0:
+                await asyncio.sleep(left)
         finally:
             self._preview = None
             await self._sync_ambience()
+
+    # Team colours
+
+    @property
+    def team_colors(self) -> list[str]:
+        """Return the names of the three colours of the team being edited."""
+        names = [name_of(color) for color in self._look(self.editing, []).shades]
+        return [*names, NO_COLOR, NO_COLOR][:3]
+
+    @callback
+    def edit_team(self, team: str) -> None:
+        """Pick colours for another team."""
+        self.editing = team
+        self._show_choice()
+
+    async def pick_color(self, place: int, name: str) -> None:
+        """Change one colour of the team being edited."""
+        colors: list = [*self._look(self.editing, []).shades, None, None][:3]
+        colors[place] = PICKS.get(name)
+        kept = [color for color in colors if color is not None]
+        if kept:
+            await self._keep_colors(kept)
+
+    async def reset_colors(self) -> None:
+        """Go back to the team's own colours."""
+        await self._keep_colors(None)
+
+    async def _keep_colors(self, colors: list | None) -> None:
+        if colors:
+            self._custom[self.editing] = colors
+        else:
+            self._custom.pop(self.editing, None)
+        self._show_choice()
+        await self._custom_store.async_save(self._custom)
 
     @callback
     def shift(self, seconds: int) -> None:
@@ -699,11 +795,10 @@ class SportLights:
             return
         finally:
             self._mark = None
-        # One second more: better just after the TV than just before.
-        self.delay = round((dt_util.utcnow() - at).total_seconds()) + 1
+        self.delay = round((dt_util.utcnow() - at).total_seconds())
         self.shift(0)
-        message = f"Délai réglé à {self.delay} secondes."
-        if self.lag is not None and self.lag > self.delay:
+        message = f"Délai réglé à {self.delay} s, plus {self.margin} s de marge."
+        if self.lag is not None and self.lag > self.delay + self.margin:
             message += (
                 f" ESPN prend environ {self.lag} s, donc les lumières"
                 " vont arriver un peu en retard."

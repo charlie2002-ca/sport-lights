@@ -25,10 +25,26 @@ AMBIENCES = [AMBIENCE_NONE, AMBIENCE_OWN, AMBIENCE_BOTH]
 
 DEFAULT_FADE_SPEED = 10
 
+# What one lamp shows during the ambience: who (0 mine, 1 opponent) and what.
+ROLE_AUTO = "Automatique"
+ROLE_NONE = "Pas d'ambiance"
+FADES = {"Mon équipe : fondu": 0, "Adversaire : fondu": 1}
+FIXED = {
+    "Mon équipe : couleur 1": (0, 0),
+    "Mon équipe : couleur 2": (0, 1),
+    "Mon équipe : couleur 3": (0, 2),
+    "Adversaire : couleur 1": (1, 0),
+    "Adversaire : couleur 2": (1, 1),
+    "Adversaire : couleur 3": (1, 2),
+}
+ROLE_WHITE = "Blanc"
+
 FLASH_SECONDS = 10
 PENALTY_SECONDS = {"football": 8, "hockey": 15}
 DEFAULT_DELAY = 60  # seconds the TV is behind the arena
 MAX_DELAY = 300
+DEFAULT_MARGIN = 5  # calibration is a person pressing a button
+MAX_MARGIN = 60
 
 # name shown -> ESPN abbreviation
 NHL = {
