@@ -81,6 +81,12 @@
       },
       "margin": {
         "name": "Safety margin"
+      },
+      "intensity": {
+        "name": "Ambience brightness"
+      },
+      "flash_intensity": {
+        "name": "Flash brightness"
       }
     },
     "button": {

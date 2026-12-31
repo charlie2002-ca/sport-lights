@@ -24,6 +24,7 @@ AMBIENCE_BOTH = "Les deux équipes"
 AMBIENCES = [AMBIENCE_NONE, AMBIENCE_OWN, AMBIENCE_BOTH]
 
 DEFAULT_FADE_SPEED = 10
+DEFAULT_INTENSITY = 50  # percent, for the ambience
 
 # What one lamp shows during the ambience: who (0 mine, 1 opponent) and what.
 ROLE_AUTO = "Automatique"

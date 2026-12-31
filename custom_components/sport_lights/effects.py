@@ -138,6 +138,21 @@ def look(name: str, reported: list[str], custom: list | None = None) -> Look:
     return Look(tuple(palette), tuple(shades))
 
 
+def dim(code: str, percent: int) -> str:
+    """Return a scene at a share of its brightness, colours unchanged."""
+    if percent >= 100:
+        return code
+    units = [code[i : i + 26] for i in range(2, len(code), 26)]
+
+    def less(part: str) -> str:
+        value = int(part, 16)
+        return f"{max(10, round(value * percent / 100)) if value else 0:04x}"
+
+    return code[:2] + "".join(
+        unit[:14] + less(unit[14:18]) + less(unit[18:22]) + unit[22:] for unit in units
+    )
+
+
 def fade(palette, speed: int, level: int) -> str:
     """Return a scene fading through the colours at a 0-1000 brightness."""
     head = f"{speed:02x}{speed:02x}02"  # 02 is Tuya's gradient mode

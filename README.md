@@ -24,6 +24,7 @@ Tout revient comme avant après la fin du match.
 | Réglage | À quoi ça sert |
 | --- | --- |
 | **Ambiance** | Aucune, Mon équipe ou Les deux équipes. S'allume dès que le match est choisi. |
+| **Intensité de l'ambiance** | Dimme toutes les lampes de l'ambiance. Pour une seule lampe, sers-toi de son propre curseur dans Maison ou Home Assistant. |
 | **Effet** | Au but : Équipe (ses couleurs), Lumière de but (rouge), Party ou Tranquille (sans flash). |
 | **Effets pour l'adversaire** | Flashe aussi quand l'autre équipe marque. |
 | **Jaune aux punitions** | Lumière jaune-orange aux punitions et aux flags des deux équipes. |
@@ -43,6 +44,8 @@ Sur la page de Sport Lights, section **Configuration**, chaque lampe a sa liste 
 | **Adversaire : …** | La même chose, aux couleurs de l'autre équipe. |
 | **Blanc** | Blanc fixe. |
 | **Pas d'ambiance** | La lampe reste comme elle est, mais flashe quand même aux buts. |
+
+**Intensité des flashs**, au même endroit, baisse la force des flashs de but.
 
 Les choix suivent les équipes de chaque match. En « Neutre », « Mon équipe » veut dire l'équipe en visite.
 

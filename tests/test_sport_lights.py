@@ -31,7 +31,6 @@ from homeassistant.util import dt as dt_util
 from custom_components.sport_lights import colors, effects, espn, lights, manager
 from custom_components.sport_lights.const import DOMAIN, EFFECTS, NFL, NHL, TEAMS
 
-
 IDS = {}
 
 
@@ -147,6 +146,8 @@ class World:
             if name == "text.set_value":
                 self.hass.states.async_set(eid, data["value"], attrs)
                 continue
+            if "brightness_pct" in data:
+                data["brightness"] = round(data["brightness_pct"] * 2.55)
             for key in ("effect", "rgb_color", "brightness"):
                 if key in data:
                     value = data[key]
@@ -814,7 +815,7 @@ def test_calibration_football_words(tmp_path, monkeypatch):
 
 
 HABS = (
-    "0c0a0a0200f003e80161000000000a0a02000000000000016103e80a0a02000003e8016100000000"
+    "0c0a0a0200f003e801f4000000000a0a0200000000000001f403e80a0a02000003e801f400000000"
 )
 
 
@@ -931,7 +932,7 @@ def test_a_colour_for_each_lamp(tmp_path, monkeypatch):
         # A bulb with a scene engine can hold one colour too.
         await give(w, "g1", "Mon équipe : couleur 1")
         await w.until(lambda: color(w, "g1") == (255, 0, 0) and not fading(w, "g1"))
-        assert w.hass.states.get("light.g1").attributes["brightness"] == 90
+        assert w.hass.states.get("light.g1").attributes["brightness"] == 127
         during = looks(w)
         w.nhl = [event("BUF", "MTL", ("0", "1"))]
         await w.until(lambda: CODE in w.scenes())
@@ -947,6 +948,84 @@ def test_a_colour_for_each_lamp(tmp_path, monkeypatch):
         await w.until(lambda: w.manager.lights.ambient is None)
         await settled(w)
         assert looks(w) == before
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_dimming(tmp_path, monkeypatch):
+    def level(w, bulb):
+        code = text(w, bulb)
+        return int(code[2:][14:18], 16) / 10
+
+    def slide(w, bulb, brightness, **more):
+        """Move a lamp's own dimmer, as Tuya Local reports it."""
+        state = w.hass.states.get(f"light.{bulb}")
+        attributes = {**state.attributes, "brightness": brightness, **more}
+        w.hass.states.async_set(f"light.{bulb}", "on", attributes)
+
+    async def scenario(w):
+        monkeypatch.setattr(lights, "SETTLE", 0.05)
+        before = looks(w)
+        # Seen at once without a game.
+        await w.do("number", "set_value", "intensity", value=20)
+        await w.until(
+            lambda: fading(w, "g1") and level(w, "g1") == level(w, "g2") == 20
+        )
+        assert w.hass.states.get("light.noma").attributes["brightness"] == 51
+        await w.do("button", "press", "test_ambience")
+        await w.until(lambda: w.manager.lights.ambient is None)
+        await settled(w)
+        assert looks(w) == before
+
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        await pick(w)
+        await w.until(lambda: fading(w, "g1") and level(w, "g1") == 20)
+        await settled(w)
+        # One lamp on its own; the others stay as they are.
+        slide(w, "g1", 204)
+        await w.until(lambda: level(w, "g1") == 80)
+        slide(w, "noma", 26)
+        await asyncio.sleep(0.2)
+        assert level(w, "g2") == 20 and fading(w, "g1")
+        assert w.hass.states.get("light.noma").attributes["brightness"] == 26
+        # Kept through a penalty, a goal and another colour.
+        await w.do("button", "press", "test_penalty")
+        assert effects.amber(800) in w.scenes() and effects.amber(200) in w.scenes()
+        w.nhl = [event(score=("0", "1"))]
+        await w.until(lambda: CODE in w.scenes())
+        await settled(w)
+        await give(w, "noma", "Mon équipe : couleur 2")
+        await w.until(lambda: color(w, "noma") == (0, 0, 255))
+        assert level(w, "g1") == 80 and level(w, "g2") == 20
+        assert w.hass.states.get("light.noma").attributes["brightness"] == 26
+        # Another colour picked by hand is not a dimmer.
+        slide(w, "g2", 200, hs_color=(120, 100), effect="off")
+        await asyncio.sleep(0.2)
+        assert not fading(w, "g2")
+        # The common one wins again.
+        await w.do("number", "set_value", "intensity", value=60)
+        await w.until(lambda: level(w, "g1") == level(w, "g2") == 60)
+        assert w.hass.states.get("light.noma").attributes["brightness"] == 153
+
+        await w.do("select", "select_option", "watching", option="Aucun")
+        await w.until(lambda: w.manager.lights.ambient is None)
+        await settled(w)
+        after = looks(w)
+        assert {k: v for k, v in after.items() if k != "light.g2"} == {
+            k: v for k, v in before.items() if k != "light.g2"
+        }
+
+        # Softer flashes, same colours.
+        w.calls.clear()
+        await w.do("number", "set_value", "flash_intensity", value=30)
+        await w.do("button", "press", "test")
+        soft = w.scenes()[0]
+        assert soft == effects.dim(CODE, 30) and len(soft) == len(CODE)
+        assert "012c" in soft and "03e803e8" not in soft
+        assert {d.get("brightness_pct") for n, d in w.calls if "rgb_color" in d} <= {
+            30,
+            None,
+        }
 
     run(scenario, tmp_path, monkeypatch)
 

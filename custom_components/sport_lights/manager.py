@@ -27,6 +27,7 @@ from .const import (
     CONF_PHONE,
     DEFAULT_DELAY,
     DEFAULT_FADE_SPEED,
+    DEFAULT_INTENSITY,
     DEFAULT_MARGIN,
     DEFAULT_TEAMS,
     DOMAIN,
@@ -99,6 +100,7 @@ class SportLights:
         self.delay = DEFAULT_DELAY
         self.margin = DEFAULT_MARGIN
         self.fade_speed = DEFAULT_FADE_SPEED
+        self.intensity = DEFAULT_INTENSITY
         self.editing = DEFAULT_TEAMS[0]  # the team whose colours are being picked
         self._custom: dict[str, list] = {}  # team -> colours picked by hand
         self._custom_store: Store[dict] = Store(hass, 1, f"{DOMAIN}.colors")
@@ -130,6 +132,7 @@ class SportLights:
         self._mark: asyncio.Future[tuple[datetime, str]] | None = None
         self._board_clock: tuple[datetime, str | None, datetime] | None = None
         self._started = False
+        self._unfollow: CALLBACK_TYPE | None = None
 
     # Entities
 
@@ -222,6 +225,7 @@ class SportLights:
         """Begin once Home Assistant runs and the bulbs are there."""
         self._started = True
         self.lights.enable_scene_codes()
+        self._unfollow = self.lights.follow_dimmers(self.refresh_ambience)
         self.refresh_ambience()
         self._spawn(self._list_games(), "games")
 
@@ -231,6 +235,9 @@ class SportLights:
             if timer:
                 timer()
         self._timer = self._list_timer = None
+        if self._unfollow:
+            self._unfollow()
+            self._unfollow = None
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
@@ -632,7 +639,7 @@ class SportLights:
             return
         previewing = self._preview is not None and not self._preview.done()
         if previewing or (self.ambience != AMBIENCE_NONE and self.game):
-            await self.lights.paint(*self._sides(), self.fade_speed)
+            await self.lights.paint(*self._sides(), self.fade_speed, self.intensity)
         elif self.ambience == AMBIENCE_NONE or not self._resume:
             await self.lights.end()
 
@@ -669,6 +676,13 @@ class SportLights:
         self._show_choice()
 
     @callback
+    def dim(self, percent: int) -> None:
+        """Set the brightness of the whole ambience."""
+        self.intensity = percent
+        self.lights.dim_all()
+        self._show_choice()
+
+    @callback
     def _show_choice(self) -> None:
         """Show a colour just picked, for a while if no game is on."""
         self._changed()
@@ -686,7 +700,9 @@ class SportLights:
 
     async def _show_ambience(self, announce: bool) -> None:
         try:
-            shown = await self.lights.paint(*self._sides(), self.fade_speed)
+            shown = await self.lights.paint(
+                *self._sides(), self.fade_speed, self.intensity
+            )
             message = "Aucune lumière disponible."
             if shown:
                 message = f"{PREVIEW_SECONDS} secondes. Pèse encore pour arrêter."

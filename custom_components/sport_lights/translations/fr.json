@@ -81,6 +81,12 @@
       },
       "margin": {
         "name": "Marge de sécurité"
+      },
+      "intensity": {
+        "name": "Intensité de l'ambiance"
+      },
+      "flash_intensity": {
+        "name": "Intensité des flashs"
       }
     },
     "button": {

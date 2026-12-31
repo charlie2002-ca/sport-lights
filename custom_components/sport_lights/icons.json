@@ -38,6 +38,12 @@
       },
       "margin": {
         "default": "mdi:shield-half-full"
+      },
+      "intensity": {
+        "default": "mdi:brightness-6"
+      },
+      "flash_intensity": {
+        "default": "mdi:brightness-7"
       }
     },
     "button": {
