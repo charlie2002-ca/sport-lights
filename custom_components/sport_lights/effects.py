@@ -96,3 +96,20 @@ def build(name: str, mood: str, reported: list[str]) -> Effect:
         step=1.0 if calm else 0.25,
         blackout=not calm,
     )
+
+
+def ambience(name: str, reported: list[str]) -> list[RGB]:
+    """Return a team's colours for steady light: white only if nothing else."""
+    palette = [color for color in team_colors(name, reported) if color != DARK]
+    if name == "Canadiens":
+        palette.reverse()  # red first, for a single bulb
+    colors = [_to_rgb(color) for color in palette if color != WHITE]
+    return colors or [_to_rgb(WHITE)]
+
+
+def spread(count: int, own: list[RGB], opponent: list[RGB]) -> list[RGB]:
+    """Share colours among bulbs, every other bulb for the opponent if any."""
+    if not opponent:
+        return [own[i % len(own)] for i in range(count)]
+    sides = (own, opponent)
+    return [sides[i % 2][i // 2 % len(sides[i % 2])] for i in range(count)]

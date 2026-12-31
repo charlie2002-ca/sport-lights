@@ -55,6 +55,9 @@
       },
       "effect": {
         "name": "Effet"
+      },
+      "ambience": {
+        "name": "Ambiance"
       }
     },
     "number": {

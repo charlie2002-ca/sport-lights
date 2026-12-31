@@ -407,6 +407,140 @@ def test_opponent_goals_only_when_asked(tmp_path, monkeypatch):
     run(scenario, tmp_path, monkeypatch)
 
 
+def color(w, light):
+    return w.hass.states.get(f"light.{light}").attributes["rgb_color"]
+
+
+def test_ambience_during_the_game(tmp_path, monkeypatch):
+    async def scenario(w):
+        blue, red = (0, 0, 255), (255, 0, 0)
+        # One bulb starts off, another in its own scene.
+        old = w.hass.states.get("light.g1")
+        w.hass.states.async_set("light.g1", "on", {**old.attributes, "effect": "Scene"})
+        old = w.hass.states.get("light.noma")
+        w.hass.states.async_set("light.noma", "off", old.attributes)
+        before = looks(w)
+
+        def play(own="0", state="in"):
+            w.events = [event("MTL", own, state, other=("BOS", "0", "ffb81c"))]
+
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        await asyncio.sleep(0.2)
+        assert looks(w) == before, "nothing without a game"
+        w.next = event("MTL", None, "pre", eid="1", hours=30)
+        await w.do("select", "select_option", "team", option="Canadiens")
+        await w.until(lambda: w.manager.game)
+        await asyncio.sleep(0.2)
+        assert looks(w) == before, "nothing before the game"
+
+        play()
+        await w.do("number", "set_value", "delay", value=0)
+        await w.do("select", "select_option", "team", option="Canadiens")
+        await w.until(lambda: color(w, "noma") == red)
+        assert (color(w, "g1"), color(w, "g2")) == (red, blue)
+        assert not w.scenes(), "steady light, no flash"
+        assert w.hass.states.get("light.noma").state == "on"
+
+        await w.do("select", "select_option", "ambience", option="Les deux équipes")
+        await w.until(lambda: color(w, "g2")[2] == 28)
+        assert color(w, "noma") == red and color(w, "g1") == blue
+
+        # A goal flashes, then the ambience comes back.
+        during = looks(w)
+        play("1")
+        await w.until(w.scenes)
+        await w.until(lambda: not w.manager._flash_lock.locked())
+        await asyncio.sleep(0.2)
+        assert looks(w) == during
+
+        # The end waits for the TV, then everything is as before.
+        play("1", "post")
+        await w.until(lambda: w.state("sensor", "game") != "Match en cours")
+        await asyncio.sleep(0.5)
+        assert looks(w) == during
+        await w.until(lambda: w.manager._ambient is None, 6)
+        # An unlit bulb or one in a scene has no colour to give back.
+        after = looks(w)
+        assert after["light.g2"] == before["light.g2"]
+        assert after["light.g1"][0] == "on" and after["light.g1"][3] == "Scene"
+        assert after["light.noma"][0] == "off"
+        assert w.hass.states.get("text.g1_scene").state == "0c0000"
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_ambience_stops_on_request(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        for key, off, on in (
+            ("ambience", "Aucune", "Mon équipe"),
+            ("team", "Aucun", "Canadiens"),
+        ):
+            await watch(w, "Canadiens")
+            await w.do("select", "select_option", "ambience", option="Mon équipe")
+            await w.until(lambda: color(w, "noma") == (255, 0, 0))
+            await w.do("select", "select_option", key, option=off)
+            await w.until(lambda: w.manager._ambient is None)
+            assert looks(w) == before
+        # A lamp turned off by hand stays off, and is not coloured again.
+        await watch(w, "Canadiens")
+        await w.until(lambda: color(w, "noma") == (255, 0, 0))
+        noma = w.hass.states.get("light.noma")
+        w.hass.states.async_set("light.noma", "off", noma.attributes)
+        await asyncio.sleep(0.3)
+        assert w.hass.states.get("light.noma").state == "off"
+        await w.do("select", "select_option", "team", option="Aucun")
+        await w.until(lambda: w.manager._ambient is None)
+        assert w.hass.states.get("light.noma").state == "off"
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_ambience_survives_reload_and_a_crash(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        await watch(w, "Canadiens")
+        await w.until(lambda: color(w, "noma") == (255, 0, 0))
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        stored = await w.manager._store.async_load()
+        assert len(stored["states"]) == 3
+
+        # A new start with the bulbs still coloured, as after a power cut.
+        fresh = manager.SportLights(w.hass, entry)
+        await fresh.load()
+        fresh.start(w.hass)
+        await w.until(lambda: fresh._ambient is None)
+        assert looks(w) == before
+        w.manager._ambient = None
+
+        await w.hass.config_entries.async_reload(entry.entry_id)
+        await w.until(lambda: color(w, "noma") == (255, 0, 0))
+        await w.hass.config_entries.async_unload(entry.entry_id)
+        assert looks(w) == before
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_ambience_reaches_a_late_bulb_and_the_test_button(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        monkeypatch.setattr(manager, "PREVIEW_SECONDS", 0.2)
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        await w.do("button", "press", "test")
+        assert looks(w) == before
+        assert any(
+            d.get("entity_id") == "light.g1" and d.get("rgb_color") == [255, 0, 0]
+            for _, d in w.calls
+        )
+        await watch(w, "Canadiens")
+        await w.until(lambda: color(w, "noma") == (255, 0, 0))
+        w.hass.states.async_set("light.dead", "on", {"rgb_color": (5, 5, 5)})
+        await w.until(lambda: color(w, "dead") == (0, 0, 255))
+
+    run(scenario, tmp_path, monkeypatch)
+
+
 def test_football(tmp_path, monkeypatch):
     async def scenario(w):
         await watch(w, "Bengals", "0")

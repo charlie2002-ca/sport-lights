@@ -3,13 +3,19 @@
 from homeassistant.components.select import SelectEntity
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import EFFECT_TEAM, EFFECTS, NO_TEAM
+from .const import AMBIENCE_NONE, AMBIENCES, EFFECT_TEAM, EFFECTS, NO_TEAM
 from .entity import SportLightsEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
     """Add the selectors."""
-    async_add_entities([TeamSelect(entry, "team"), EffectSelect(entry, "effect")])
+    async_add_entities(
+        [
+            AmbienceSelect(entry, "ambience"),
+            TeamSelect(entry, "team"),
+            EffectSelect(entry, "effect"),
+        ]
+    )
 
 
 class TeamSelect(SportLightsEntity, SelectEntity, RestoreEntity):
@@ -52,3 +58,25 @@ class EffectSelect(SportLightsEntity, SelectEntity, RestoreEntity):
     async def async_select_option(self, option: str) -> None:
         self.manager.effect = option
         self.async_write_ha_state()
+
+
+class AmbienceSelect(SportLightsEntity, SelectEntity, RestoreEntity):
+    """Steady team colours while the game is on."""
+
+    _attr_options = AMBIENCES
+
+    @property
+    def current_option(self) -> str:
+        return self.manager.ambience
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        self.manager.ambience = (
+            last.state if last and last.state in AMBIENCES else AMBIENCE_NONE
+        )
+
+    async def async_select_option(self, option: str) -> None:
+        self.manager.ambience = option
+        self.async_write_ha_state()
+        self.manager.refresh_ambience()

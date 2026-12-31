@@ -16,6 +16,7 @@ Il faut Home Assistant 2026.11 ou plus récent.
 | --- | --- |
 | **J'écoute** | L'équipe que tu regardes. `Aucun` arrête tout. |
 | **Effet** | Équipe (ses couleurs), Lumière de but (rouge), Party ou Tranquille (sans flash). |
+| **Ambiance** | Garde les lumières aux couleurs de ton équipe, ou des deux équipes, pendant le match, sans flash. Elles reviennent comme avant à la fin. |
 | **Effets pour l'adversaire** | Flashe aussi quand l'autre équipe marque, à ses couleurs. |
 | **Délai télé** | Le retard de ta télé sur le pointage en direct. |
 | **Calibrer** | Mesure ce délai pendant un match. Pèse une fois, attends l'avis sur ton téléphone, puis pèse encore quand ta télé affiche la même heure de jeu. |

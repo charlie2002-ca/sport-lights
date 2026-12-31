@@ -6,11 +6,13 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_ENTITY_ID,
+    STATE_OFF,
     STATE_ON,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
@@ -21,10 +23,13 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.state import async_reproduce_state
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import espn
 from .const import (
+    AMBIENCE_BOTH,
+    AMBIENCE_NONE,
     CALIBRATION_MARGIN,
     CONF_FIELD_GOALS,
     CONF_LIGHTS,
@@ -32,13 +37,14 @@ from .const import (
     CONF_TEAMS,
     DEFAULT_DELAY,
     DEFAULT_TEAMS,
+    DOMAIN,
     EFFECT_TEAM,
     FLASH_SECONDS,
     MAX_DELAY,
     NO_TEAM,
     TEAMS,
 )
-from .effects import Effect, build
+from .effects import Effect, ambience, build, spread
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,6 +55,17 @@ ERROR_POLL = 60
 SOON = timedelta(minutes=10)
 CALIBRATION_TIMEOUT = 180
 SCENE = "Scene"
+PREVIEW_SECONDS = 5
+AMBIENCE_BRIGHTNESS = 50
+
+
+@dataclass
+class Saved:
+    """How bulbs were, and the scene recipes they held."""
+
+    states: dict[str, State] = field(default_factory=dict)
+    codes: dict[str, str] = field(default_factory=dict)  # light -> text entity
+    before: dict[str, str] = field(default_factory=dict)  # light -> recipe
 
 
 def _scores(game: espn.Game) -> dict[str, int | None]:
@@ -79,6 +96,14 @@ class SportLights:
         self._clock_moved = asyncio.Event()
         self._pressed = asyncio.Event()
         self._calibration: asyncio.Task | None = None
+        self.ambience = AMBIENCE_NONE
+        self._started = False
+        self._looked = False
+        self._ambient: Saved | None = None
+        self._painted: set[str] = set()
+        self._scheme: tuple | None = None
+        self._ending: asyncio.Task | None = None
+        self._store: Store[dict] = Store(hass, 1, f"{DOMAIN}.ambience")
 
     # Entities
 
@@ -100,9 +125,21 @@ class SportLights:
 
     # Life cycle
 
+    async def load(self) -> None:
+        """Recall how the bulbs were if we stopped during the ambience."""
+        if data := await self._store.async_load():
+            states = [State.from_dict(item) for item in data["states"]]
+            self._ambient = Saved(
+                {state.entity_id: state for state in states if state},
+                data["codes"],
+                data["before"],
+            )
+
     @callback
     def start(self, _hass: HomeAssistant) -> None:
         """Prepare the bulbs once Home Assistant runs."""
+        self._started = True
+        self._spawn(self._sync_ambience(), "ambience")
         self._enable_scene_codes()
 
     async def stop(self) -> None:
@@ -114,6 +151,8 @@ class SportLights:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        async with self._flash_lock:
+            await self._end_ambience()
 
     def _spawn(self, coro, name: str) -> asyncio.Task:
         task = self.hass.async_create_background_task(coro, f"sport_lights {name}")
@@ -130,12 +169,14 @@ class SportLights:
             task.cancel()
         self.team = team
         self.game = None
+        self._looked = False
         self.colors = []
         self.reachable = True
         if self._timer:
             self._timer()
             self._timer = None
         self._changed()
+        self.refresh_ambience()
         if team in TEAMS:
             self._spawn(self._first_look(team, announce), "team")
 
@@ -195,14 +236,20 @@ class SportLights:
             else:
                 if team == self.team:
                     self.reachable = True
+                    self._looked = True
                     self._update(snapshot)
                     wait = self._interval()
+                    self._follow_ambience(ended=bool(live) and not self._live)
             if team != self.team:
                 return  # the newer choice does its own reading
             if self._timer:
                 self._timer()
             self._timer = async_call_later(self.hass, wait, self._due)
             self._changed()
+
+    @property
+    def _live(self) -> bool:
+        return self.game is not None and self.game.state == "in"
 
     @callback
     def _due(self, _now) -> None:
@@ -324,11 +371,8 @@ class SportLights:
     ) -> str:
         """Play the effect, put the lights back, and say what was used."""
         async with self._flash_lock:
-            saved: dict[str, State] = {}
-            for light in self._bulbs():
-                state = self.hass.states.get(light)
-                if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                    saved[light] = state
+            snapshot = self._capture(self._bulbs())
+            saved = snapshot.states
             if not saved:
                 return "Aucune lumière disponible."
             if team is None:
@@ -342,23 +386,13 @@ class SportLights:
                 if SCENE in (state.attributes.get("effect_list") or [])
             ]
             colors = [light for light in saved if light not in scenes]
-            codes: dict[str, str | None] = {}
-            for light in scenes:
-                entry = self._scene_code_entity(light)
-                state = self.hass.states.get(entry.entity_id) if entry else None
-                if state and state.state != STATE_UNAVAILABLE:
-                    codes[light] = entry.entity_id
-            before = {
-                light: self.hass.states.get(text).state for light, text in codes.items()
-            }
+            codes = snapshot.codes
             try:
                 await self._play(effect, scenes, list(codes.values()), colors)
             finally:
                 # Shielded so a reload in the middle never leaves bulbs flashing.
                 await asyncio.shield(
-                    self.hass.async_create_task(
-                        self._restore(saved, scenes, codes, before)
-                    )
+                    self.hass.async_create_task(self._restore(snapshot, scenes))
                 )
             message = f"{team} : {len(saved)} ampoule(s)."
             if len(codes) < len(scenes):
@@ -405,21 +439,33 @@ class SportLights:
                     )
         await asyncio.sleep(max(0, end - time.monotonic()))
 
-    async def _restore(
-        self,
-        saved: dict[str, State],
-        scenes: list[str],
-        codes: dict[str, str],
-        before: dict[str, str],
-    ) -> None:
+    def _capture(self, lights: list[str]) -> Saved:
+        """Note how the available lights are."""
+        saved = Saved()
+        for light in lights:
+            state = self.hass.states.get(light)
+            if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                continue
+            saved.states[light] = state
+            if SCENE not in (state.attributes.get("effect_list") or []):
+                continue
+            entry = self._scene_code_entity(light)
+            text = self.hass.states.get(entry.entity_id) if entry else None
+            if text and text.state != STATE_UNAVAILABLE:
+                saved.codes[light] = entry.entity_id
+                saved.before[light] = text.state
+        return saved
+
+    async def _restore(self, saved: Saved, scenes: list[str]) -> None:
+        """Put lights back; scenes are those that may be playing one now."""
         replay = [
             light
-            for light in scenes
-            if saved[light].state == STATE_ON
-            and saved[light].attributes.get("effect") == SCENE
+            for light, state in saved.states.items()
+            if state.state == STATE_ON and state.attributes.get("effect") == SCENE
         ]
+        scenes = list(dict.fromkeys([*scenes, *replay]))
         for light in scenes:
-            old = before.get(light)
+            old = saved.before.get(light)
             if light in replay and old not in (
                 None,
                 "",
@@ -428,7 +474,9 @@ class SportLights:
             ):
                 # It was playing its own scene: give that recipe back.
                 await self._call(
-                    "text", "set_value", {ATTR_ENTITY_ID: codes[light], "value": old}
+                    "text",
+                    "set_value",
+                    {ATTR_ENTITY_ID: saved.codes[light], "value": old},
                 )
         if scenes:
             # Leaving the scene through off forces the old state to be sent.
@@ -440,14 +488,129 @@ class SportLights:
                 "light", "turn_on", {ATTR_ENTITY_ID: replay, "effect": SCENE}
             )
         await async_reproduce_state(
-            self.hass, [state for light, state in saved.items() if light not in replay]
+            self.hass,
+            [state for light, state in saved.states.items() if light not in replay],
         )
+
+    # Ambience
+
+    @callback
+    def refresh_ambience(self) -> None:
+        """Apply a choice just made."""
+        if self._ending:
+            self._ending.cancel()
+            self._ending = None
+        self._spawn(self._sync_ambience(), "ambience")
+
+    @callback
+    def _follow_ambience(self, *, ended: bool) -> None:
+        """Keep up with the game after a reading."""
+        if ended:
+            # Lights going back early would give the ending away.
+            self._ending = self._spawn(self._sync_ambience(self.delay + 2), "ending")
+        elif (self._ending is None or self._ending.done()) and (
+            self.ambience != AMBIENCE_NONE or self._ambient
+        ):
+            self._spawn(self._sync_ambience(), "ambience")
+
+    async def _sync_ambience(self, wait: float = 0) -> None:
+        await asyncio.sleep(wait)
+        async with self._flash_lock:
+            if not self._started:
+                return
+            if self.ambience != AMBIENCE_NONE:
+                if self.team in TEAMS and not self._looked:
+                    return  # not known yet whether a game is on
+                if self._live:
+                    await self._paint()
+                    return
+            await self._end_ambience()
+
+    def _ambience_scheme(self) -> tuple:
+        known = self.team in TEAMS
+        team = self.team if known else (self.teams or DEFAULT_TEAMS)[0]
+        own, other = ambience(team, self.colors), []
+        if self.ambience == AMBIENCE_BOTH and self.opponent:
+            other = ambience(self.opponent, self.game.opponent.colors)
+        return own, other
+
+    async def _paint(self) -> None:
+        """Colour the bulbs once each, so a change made by hand is kept."""
+        scheme = self._ambience_scheme()
+        if scheme != self._scheme:
+            self._scheme = scheme
+            self._painted.clear()
+        bulbs = self._bulbs()
+        now = self._capture([light for light in bulbs if light not in self._painted])
+        if not now.states:
+            return
+        if self._ambient is None:
+            self._ambient = Saved()
+        fresh = [light for light in now.states if light not in self._ambient.states]
+        for light in fresh:
+            self._ambient.states[light] = now.states[light]
+            if light in now.codes:
+                self._ambient.codes[light] = now.codes[light]
+                self._ambient.before[light] = now.before[light]
+        if fresh:
+            await self._store.async_save(
+                {
+                    "states": [s.as_dict() for s in self._ambient.states.values()],
+                    "codes": self._ambient.codes,
+                    "before": self._ambient.before,
+                }
+            )
+        self._painted.update(now.states)
+        playing = [
+            light
+            for light, state in now.states.items()
+            if state.attributes.get("effect") == SCENE
+        ]
+        if playing:
+            # Tuya Local only leaves a scene for a colour by way of off.
+            await self._call("light", "turn_off", {ATTR_ENTITY_ID: playing})
+            await asyncio.sleep(1)
+        calls = []
+        for light, color in zip(bulbs, spread(len(bulbs), *scheme), strict=True):
+            if light not in now.states:
+                continue
+            data = {ATTR_ENTITY_ID: light, "rgb_color": list(color)}
+            if now.states[light].state != STATE_ON:
+                data["brightness_pct"] = AMBIENCE_BRIGHTNESS
+            calls.append(self._call("light", "turn_on", data))
+        await asyncio.gather(*calls)
+
+    async def _end_ambience(self) -> None:
+        """Put the bulbs back as they were before the ambience."""
+        self._painted.clear()
+        self._scheme = None
+        if self._ambient is None:
+            return
+        playing = []
+        for light in list(self._ambient.states):
+            state = self.hass.states.get(light)
+            if state and state.state == STATE_OFF:
+                del self._ambient.states[light]  # turned off by hand: leave it so
+            elif state and state.attributes.get("effect") == SCENE:
+                playing.append(light)
+        if self._ambient.states:
+            await self._restore(self._ambient, playing)
+        self._ambient = None
+        await self._store.async_remove()
 
     # Buttons
 
     async def test(self) -> None:
-        """Flash now and report on the phone."""
-        await self.notify("Test", await self.flash())
+        """Flash now, show the ambience, and report on the phone."""
+        message = await self.flash()
+        async with self._flash_lock:
+            if self.ambience != AMBIENCE_NONE and self._ambient is None:
+                try:
+                    await self._paint()
+                    await asyncio.sleep(PREVIEW_SECONDS)
+                finally:
+                    await self._end_ambience()
+        await self.notify("Test", message)
 
     async def calibrate(self) -> None:
         """Start measuring the TV delay, or finish on the second press."""
