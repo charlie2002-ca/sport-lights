@@ -51,6 +51,11 @@ CALIBRATION_TIMEOUT = 180
 SCENE = "Scene"
 
 
+def _scores(game: espn.Game) -> dict[str, int | None]:
+    other = game.opponent
+    return {"own": game.score, "opponent": other.score if other else None}
+
+
 class SportLights:
     """State and behaviour shared by the entities."""
 
@@ -63,7 +68,8 @@ class SportLights:
         self.game: espn.Game | None = None
         self.colors: list[str] = []
         self.reachable = True
-        self._best = 0
+        self.opponent_goals = False
+        self._best = {"own": 0, "opponent": 0}
         self._listeners: list[Callable[[], None]] = []
         self._timer: CALLBACK_TYPE | None = None
         self._tasks: set[asyncio.Task] = set()
@@ -126,7 +132,6 @@ class SportLights:
         self.game = None
         self.colors = []
         self.reachable = True
-        self._best = 0
         if self._timer:
             self._timer()
             self._timer = None
@@ -140,6 +145,15 @@ class SportLights:
             await self.notify(team, self.status)
 
     @property
+    def opponent(self) -> str | None:
+        """Return the other team's name, as in our own list when it is there."""
+        if self.team not in TEAMS or not self.game or not self.game.opponent:
+            return None
+        other = self.game.opponent
+        key = (*TEAMS[self.team][:2], other.abbr)
+        return next((name for name, team in TEAMS.items() if team == key), other.name)
+
+    @property
     def status(self) -> str:
         """Describe the game without its score, which would spoil it."""
         if self.team not in TEAMS:
@@ -149,14 +163,15 @@ class SportLights:
         game = self.game
         if game is None:
             return "Aucun match prévu"
+        versus = f" contre {self.opponent}" if self.opponent else ""
         if game.state == "in":
-            return "Match en cours"
+            return f"Match en cours{versus}"
         if game.state == "post":
             return "Match terminé"
         if game.start is None:
             return "Match à venir"
         local = dt_util.as_local(game.start)
-        return f"Prochain match : {local:%d/%m} à {local.hour} h {local:%M}"
+        return f"Prochain match{versus} : {local:%d/%m} à {local.hour} h {local:%M}"
 
     async def poll(self, _now=None) -> None:
         """Read the scoreboard and plan the next reading."""
@@ -214,33 +229,44 @@ class SportLights:
             return
         if old is None or old.event_id != new.event_id:
             # The first score seen is where counting starts, not a goal.
-            self._best = new.score or 0
+            self._best = {side: s or 0 for side, s in _scores(new).items()}
             return
         if new.state == "in" and (old.period, old.clock) != (new.period, new.clock):
             self._clock_moved.set()
-        if old.state == "in" and old.score is not None and new.score is not None:
-            if self._scored(old.score, new.score):
-                task = self._spawn(self._goal(self.team), "goal")
+        if old.state != "in":
+            return
+        before, after = _scores(old), _scores(new)
+        for side in ("own", "opponent"):
+            if before[side] is None or after[side] is None:
+                continue
+            if self._scored(before[side], after[side], self._best[side]) and (
+                side == "own" or self.opponent_goals
+            ):
+                task = self._spawn(self._goal(self.team, side == "opponent"), "goal")
                 self._goals.add(task)
                 task.add_done_callback(self._goals.discard)
-            self._best = max(self._best, new.score)
+            self._best[side] = max(self._best[side], after[side])
 
-    def _scored(self, before: int, after: int) -> bool:
+    def _scored(self, before: int, after: int, best: int) -> bool:
         football = TEAMS[self.team][0] == "football"
         least = (3 if self.config.get(CONF_FIELD_GOALS) else 6) if football else 1
         if after - before < least:
             return False
         # A feed hiccup (3, 0, 3) is not a goal; one scored again after a
         # refused goal (3, 2, 3) is.
-        return after > self._best or before >= self._best - (8 if football else 1)
+        return after > best or before >= best - (8 if football else 1)
 
-    async def _goal(self, team: str) -> None:
+    async def _goal(self, team: str, opponent: bool) -> None:
+        # Kept now: the game may be over and gone once the wait ends.
+        name, colors = team, self.colors
+        if opponent and self.game and self.game.opponent:
+            name, colors = self.opponent, self.game.opponent.colors
         await asyncio.sleep(self.delay)
-        if team == self.team:
+        if team == self.team and (self.opponent_goals or not opponent):
             # Past the wait, changing team must not cut the flash short.
             if task := asyncio.current_task():
                 self._goals.discard(task)
-            await self.flash()
+            await self.flash(name, colors)
 
     # Lights
 
@@ -293,7 +319,9 @@ class SportLights:
         except (HomeAssistantError, ValueError) as err:
             _LOGGER.warning("%s.%s failed: %s", domain, service, err)
 
-    async def flash(self) -> str:
+    async def flash(
+        self, team: str | None = None, colors_reported: list[str] | None = None
+    ) -> str:
         """Play the effect, put the lights back, and say what was used."""
         async with self._flash_lock:
             saved: dict[str, State] = {}
@@ -303,8 +331,11 @@ class SportLights:
                     saved[light] = state
             if not saved:
                 return "Aucune lumière disponible."
-            team = self.team if self.team in TEAMS else (self.teams or DEFAULT_TEAMS)[0]
-            effect = build(team, self.effect, self.colors)
+            if team is None:
+                known = self.team in TEAMS
+                team = self.team if known else (self.teams or DEFAULT_TEAMS)[0]
+                colors_reported = self.colors
+            effect = build(team, self.effect, colors_reported or [])
             scenes = [
                 light
                 for light, state in saved.items()

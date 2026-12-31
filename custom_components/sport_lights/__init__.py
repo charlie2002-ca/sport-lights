@@ -7,7 +7,13 @@ from homeassistant.helpers.start import async_at_started
 
 from .manager import SportLights
 
-PLATFORMS = [Platform.BUTTON, Platform.NUMBER, Platform.SELECT, Platform.SENSOR]
+PLATFORMS = [
+    Platform.BUTTON,
+    Platform.NUMBER,
+    Platform.SELECT,
+    Platform.SENSOR,
+    Platform.SWITCH,
+]
 
 type SportLightsEntry = ConfigEntry[SportLights]
 

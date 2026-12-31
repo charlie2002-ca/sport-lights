@@ -16,6 +16,16 @@ class EspnError(Exception):
 
 
 @dataclass(frozen=True)
+class Opponent:
+    """The other side of the game."""
+
+    abbr: str
+    name: str
+    score: int | None
+    colors: list[str]
+
+
+@dataclass(frozen=True)
 class Game:
     """The parts of a game that matter here."""
 
@@ -25,6 +35,7 @@ class Game:
     score: int | None
     period: int | None
     clock: str | None
+    opponent: Opponent | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +59,16 @@ def _colors(team: dict) -> list[str]:
     return [team[key] for key in ("color", "alternateColor") if team.get(key)]
 
 
+def _opponent(sides: list, own: dict) -> Opponent | None:
+    for side in sides:
+        team = side.get("team") or {}
+        if side is not own and team.get("abbreviation"):
+            abbr = team["abbreviation"]
+            name = team.get("shortDisplayName") or team.get("displayName") or abbr
+            return Opponent(abbr, name, _score(side.get("score")), _colors(team))
+    return None
+
+
 def parse_events(events, abbr: str) -> Snapshot:
     """Pick the team's game: the live one first, then the next, then the last."""
     try:
@@ -60,7 +81,8 @@ def _parse(events, abbr: str) -> Snapshot:
     found = []
     for event in events or []:
         for competition in event.get("competitions") or []:
-            for side in competition.get("competitors") or []:
+            sides = competition.get("competitors") or []
+            for side in sides:
                 team = side.get("team") or {}
                 if team.get("abbreviation") != abbr:
                     continue
@@ -78,6 +100,7 @@ def _parse(events, abbr: str) -> Snapshot:
                     score=_score(side.get("score")),
                     period=status.get("period"),
                     clock=status.get("displayClock"),
+                    opponent=_opponent(sides, side),
                 )
                 found.append(Snapshot(game, _colors(team)))
     order = {"in": 0, "pre": 1, "post": 2}

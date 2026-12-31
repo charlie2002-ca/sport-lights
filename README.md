@@ -16,10 +16,11 @@ Il faut Home Assistant 2026.11 ou plus récent.
 | --- | --- |
 | **J'écoute** | L'équipe que tu regardes. `Aucun` arrête tout. |
 | **Effet** | Équipe (ses couleurs), Lumière de but (rouge), Party ou Tranquille (sans flash). |
+| **Effets pour l'adversaire** | Flashe aussi quand l'autre équipe marque, à ses couleurs. |
 | **Délai télé** | Le retard de ta télé sur le pointage en direct. |
 | **Calibrer** | Mesure ce délai pendant un match. Pèse une fois, attends l'avis sur ton téléphone, puis pèse encore quand ta télé affiche la même heure de jeu. |
 | **Tester** | Fait l'effet tout de suite. |
-| **Match** | Match en cours ou prochain match, jamais le pointage. |
+| **Match** | Match en cours ou prochain match, contre qui, jamais le pointage. |
 
 Au football, l'effet part aux touchés. Une option ajoute les placements.
 

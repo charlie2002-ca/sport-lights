@@ -74,6 +74,16 @@
       "game": {
         "name": "Match"
       }
+    },
+    "switch": {
+      "opponent": {
+        "name": "Effets pour l'adversaire",
+        "state_attributes": {
+          "opponent": {
+            "name": "Adversaire"
+          }
+        }
+      }
     }
   }
 }

@@ -33,7 +33,16 @@ from custom_components.sport_lights import effects, espn, manager
 from custom_components.sport_lights.const import DOMAIN, EFFECTS, NFL, NHL, TEAMS
 
 
-def event(abbr, score="0", state="in", eid="1", clock="20:00", hours=0, color="0033a0"):
+def event(
+    abbr,
+    score="0",
+    state="in",
+    eid="1",
+    clock="20:00",
+    hours=0,
+    color="0033a0",
+    other=("XXX", "9", "00ff00"),
+):
     """Build one scoreboard event."""
     start = dt_util.utcnow() + timedelta(hours=hours)
     status = {"displayClock": clock, "period": 1, "type": {"state": state}}
@@ -46,7 +55,10 @@ def event(abbr, score="0", state="in", eid="1", clock="20:00", hours=0, color="0
                 "status": status,
                 "competitors": [
                     {"score": score, "team": {"abbreviation": abbr, "color": color}},
-                    {"score": "9", "team": {"abbreviation": "XXX"}},
+                    {
+                        "score": other[1],
+                        "team": {"abbreviation": other[0], "color": other[2]},
+                    },
                 ],
             }
         ],
@@ -173,7 +185,7 @@ async def world(tmp_path, monkeypatch, restore=None, **answers):
     monkeypatch.setattr(manager, "ERROR_POLL", 0.05)
     monkeypatch.setattr(manager, "FLASH_SECONDS", 0.6)
 
-    for domain in ("light", "text", "button", "number", "select"):
+    for domain in ("light", "text", "button", "number", "select", "switch"):
         assert await async_setup_component(hass, domain, {})
     for domain, name in (
         ("light", "turn_on"),
@@ -302,7 +314,7 @@ def test_goal_flashes_and_restores(tmp_path, monkeypatch):
         await watch(w, "Canadiens", "2")
         await asyncio.sleep(0.3)
         assert not w.scenes(), "the first score seen is not a goal"
-        assert w.state("sensor", "game") == "Match en cours"
+        assert w.state("sensor", "game") == "Match en cours contre XXX"
         w.events = [event("MTL", "3")]
         await w.until(w.scenes)
         await w.until(lambda: not w.manager._flash_lock.locked())
@@ -340,6 +352,57 @@ def test_overtime_goal_that_ends_the_game(tmp_path, monkeypatch):
         w.next = event("MTL", None, "pre", eid="2", hours=48)
         w.events = [event("MTL", "3", "post")]
         await w.until(w.scenes)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_opponent_goals_only_when_asked(tmp_path, monkeypatch):
+    async def scenario(w):
+        def score(own, other, state="in"):
+            w.events = [event("MTL", own, state, other=("BOS", other, "ffb81c"))]
+
+        await watch(w, "Canadiens", "0")
+        score("0", "0")
+        w.events[0]["id"] = "5"
+        await w.until(lambda: w.manager.opponent == "Bruins")
+        assert w.state("sensor", "game") == "Match en cours contre Bruins"
+        assert w.state("switch", "opponent") == "off"
+        score("0", "0")
+        await asyncio.sleep(0.2)
+        score("0", "1")
+        await asyncio.sleep(0.3)
+        assert not w.scenes()
+
+        await w.do("switch", "turn_on", "opponent")
+        await asyncio.sleep(0.2)
+        assert not w.scenes(), "turning it on does not replay an old goal"
+        before = looks(w)
+        score("0", "2")
+        await w.until(w.scenes)
+        gold = effects.build("Bruins", "Équipe", ["ffb81c"]).code
+        assert w.scenes() == [gold]
+        await w.until(lambda: not w.manager._flash_lock.locked())
+        await asyncio.sleep(0.2)
+        assert looks(w) == before
+
+        score("1", "2")
+        await w.until(lambda: len(w.scenes()) == 2)
+        assert w.scenes()[1] == effects.CANADIENS_CODE
+
+        # Turned off while waiting for the TV: nothing plays.
+        await w.until(lambda: not w.manager._flash_lock.locked())
+        await w.do("number", "set_value", "delay", value=1)
+        score("1", "3")
+        await w.until(lambda: w.manager._goals)
+        await w.do("switch", "turn_off", "opponent")
+        await asyncio.sleep(1.3)
+        assert len(w.scenes()) == 2
+
+        # Their overtime winner ends the game and still counts.
+        await w.do("switch", "turn_on", "opponent")
+        await w.do("number", "set_value", "delay", value=0)
+        score("1", "4", "post")
+        await w.until(lambda: len(w.scenes()) == 3)
 
     run(scenario, tmp_path, monkeypatch)
 
@@ -438,7 +501,7 @@ def test_next_game_and_outage(tmp_path, monkeypatch):
         await w.until(lambda: "inaccessible" in w.state("sensor", "game"))
         w.broken = False
         w.events = [event("BOS")]
-        await w.until(lambda: w.state("sensor", "game") == "Match en cours")
+        await w.until(lambda: "Match en cours" in w.state("sensor", "game"))
 
     run(scenario, tmp_path, monkeypatch)
 
@@ -462,6 +525,7 @@ def test_choices_survive_a_restart(tmp_path, monkeypatch):
         assert w.state("select", "team") == "Bengals"
         assert w.state("select", "effect") == "Party"
         assert w.state("number", "delay") == "33"
+        assert w.state("switch", "opponent") == "on"
         await asyncio.sleep(0.2)
         assert not w.messages
 
@@ -473,6 +537,7 @@ def test_choices_survive_a_restart(tmp_path, monkeypatch):
             "select.sport_lights_watching": "Bengals",
             "select.sport_lights_effect": "Party",
             "number.sport_lights_tv_delay": "33",
+            "switch.sport_lights_opponent_effects": "on",
         },
     )
 

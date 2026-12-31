@@ -74,6 +74,16 @@
       "game": {
         "name": "Game"
       }
+    },
+    "switch": {
+      "opponent": {
+        "name": "Opponent effects",
+        "state_attributes": {
+          "opponent": {
+            "name": "Opponent"
+          }
+        }
+      }
     }
   }
 }
