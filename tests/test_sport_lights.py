@@ -1,0 +1,545 @@
+"""Run the integration in a real Home Assistant core with fake bulbs and scores.
+
+python -m pytest tests
+"""
+
+import asyncio
+import copy
+import pathlib
+import sys
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from types import MappingProxyType
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from aiohttp import ClientSession, web
+from homeassistant import loader
+from homeassistant.config_entries import ConfigEntries, ConfigEntry
+from homeassistant.core import HomeAssistant, State
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import category_registry as cr
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity, frame, restore_state, translation
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import floor_registry as fr
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import label_registry as lr
+from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+
+from custom_components.sport_lights import effects, espn, manager
+from custom_components.sport_lights.const import DOMAIN, EFFECTS, NFL, NHL, TEAMS
+
+
+def event(abbr, score="0", state="in", eid="1", clock="20:00", hours=0, color="0033a0"):
+    """Build one scoreboard event."""
+    start = dt_util.utcnow() + timedelta(hours=hours)
+    status = {"displayClock": clock, "period": 1, "type": {"state": state}}
+    return {
+        "id": eid,
+        "date": start.strftime("%Y-%m-%dT%H:%MZ"),
+        "status": status,
+        "competitions": [
+            {
+                "status": status,
+                "competitors": [
+                    {"score": score, "team": {"abbreviation": abbr, "color": color}},
+                    {"score": "9", "team": {"abbreviation": "XXX"}},
+                ],
+            }
+        ],
+    }
+
+
+class World:
+    """A Home Assistant with bulbs that remember what they were told."""
+
+    def __init__(self, hass):
+        self.hass = hass
+        self.events = []
+        self.next = None
+        self.broken = False
+        self.requests = 0
+        self.calls = []
+        self.messages = []
+
+    async def http(self, request):
+        self.requests += 1
+        if self.broken:
+            return web.Response(status=500)
+        if request.path.endswith("/scoreboard"):
+            return web.json_response({"events": self.events})
+        abbr = request.path.rsplit("/", 1)[1].upper()
+        nxt = [self.next] if self.next else []
+        return web.json_response(
+            {"team": {"abbreviation": abbr, "color": "ff0000", "nextEvent": nxt}}
+        )
+
+    async def service(self, call):
+        data = dict(call.data)
+        name = f"{call.domain}.{call.service}"
+        self.calls.append((name, data))
+        ids = data.get("entity_id")
+        ids = [ids] if isinstance(ids, str) else ids
+        if call.domain == "notify":
+            self.messages.append(data["message"])
+            return
+        for eid in ids:
+            old = self.hass.states.get(eid)
+            attrs = dict(old.attributes)
+            if name == "text.set_value":
+                self.hass.states.async_set(eid, data["value"], attrs)
+                continue
+            for key in ("effect", "rgb_color", "brightness"):
+                if key in data:
+                    value = data[key]
+                    attrs[key] = tuple(value) if isinstance(value, list) else value
+            if "rgb_color" in data or name == "light.turn_off":
+                attrs["effect"] = "off" if "effect_list" in attrs else None
+            state = "off" if name == "light.turn_off" else "on"
+            self.hass.states.async_set(eid, state, attrs)
+
+    def eid(self, domain, key):
+        entry = self.hass.config_entries.async_entries(DOMAIN)[0]
+        return er.async_get(self.hass).async_get_entity_id(
+            domain, DOMAIN, f"{entry.entry_id}_{key}"
+        )
+
+    def state(self, domain, key):
+        return self.hass.states.get(self.eid(domain, key)).state
+
+    async def do(self, domain, service, key, **data):
+        await self.hass.services.async_call(
+            domain, service, {"entity_id": self.eid(domain, key), **data}, blocking=True
+        )
+
+    async def until(self, check, seconds=4):
+        async with asyncio.timeout(seconds):
+            while not check():
+                await asyncio.sleep(0.01)
+
+    def scenes(self):
+        return [d["value"] for n, d in self.calls if n == "text.set_value"]
+
+    @property
+    def manager(self):
+        return self.hass.config_entries.async_entries(DOMAIN)[0].runtime_data
+
+
+@asynccontextmanager
+async def world(tmp_path, monkeypatch, restore=None, **answers):
+    """Start a core, add the integration through its form, and clean up."""
+    (tmp_path / "custom_components").mkdir()
+    (tmp_path / "custom_components" / DOMAIN).symlink_to(
+        ROOT / "custom_components" / DOMAIN
+    )
+    hass = HomeAssistant(str(tmp_path))
+    frame.async_setup(hass)
+    loader.async_setup(hass)
+    translation.async_setup(hass)
+    entity.async_setup(hass)
+    hass.config_entries = ConfigEntries(hass, {})
+    await hass.config_entries.async_initialize()
+    dr.async_setup(hass)
+    for registry in (dr, ar, fr, lr, cr, er, ir):
+        result = registry.async_load(hass)
+        if asyncio.iscoroutine(result):
+            await result
+    await restore_state.async_load(hass)
+    for eid, value in (restore or {}).items():
+        extra = None
+        if eid.startswith("number."):
+            from homeassistant.components.number import NumberExtraStoredData
+
+            extra = NumberExtraStoredData(180, 0, 1, "s", float(value))
+        restore_state.async_get(hass).last_states_by_entity_id[eid] = (
+            restore_state.StoredState(State(eid, value), extra, dt_util.utcnow())
+        )
+
+    w = World(hass)
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", w.http)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    monkeypatch.setattr(espn, "BASE", f"http://127.0.0.1:{port}")
+    session = ClientSession()
+    monkeypatch.setattr(manager, "async_get_clientsession", lambda _: session)
+    monkeypatch.setattr(manager, "LIVE_POLL", 0.05)
+    monkeypatch.setattr(manager, "ERROR_POLL", 0.05)
+    monkeypatch.setattr(manager, "FLASH_SECONDS", 0.6)
+
+    for domain in ("light", "text", "button", "number", "select"):
+        assert await async_setup_component(hass, domain, {})
+    for domain, name in (
+        ("light", "turn_on"),
+        ("light", "turn_off"),
+        ("text", "set_value"),
+        ("notify", "send_message"),
+    ):
+        hass.services.async_register(domain, name, w.service)
+
+    tuya = ConfigEntry(
+        version=1,
+        minor_version=1,
+        domain="tuya_local",
+        title="g",
+        data={},
+        options={},
+        source="user",
+        unique_id="g",
+        discovery_keys=MappingProxyType({}),
+        subentries_data=(),
+    )
+    hass.config_entries._entries[tuya.entry_id] = tuya
+    registry = er.async_get(hass)
+    for g in ("g1", "g2"):
+        device = dr.async_get(hass).async_get_or_create(
+            config_entry_id=tuya.entry_id, identifiers={("tuya_local", g)}
+        )
+        registry.async_get_or_create(
+            "light",
+            "tuya_local",
+            f"{g}l",
+            suggested_object_id=g,
+            device_id=device.id,
+            config_entry=tuya,
+        )
+        registry.async_get_or_create(
+            "text",
+            "tuya_local",
+            f"{g}t",
+            suggested_object_id=f"{g}_scene",
+            device_id=device.id,
+            config_entry=tuya,
+            translation_key="scene",
+            disabled_by=er.RegistryEntryDisabler.INTEGRATION,
+        )
+        hass.states.async_set(
+            f"light.{g}",
+            "on",
+            {
+                "effect_list": ["Scene", "Music", "off"],
+                "effect": "off",
+                "brightness": 90,
+                "rgb_color": (9, 8, 7),
+                "supported_color_modes": ["rgb"],
+                "color_mode": "rgb",
+            },
+        )
+        hass.states.async_set(f"text.{g}_scene", "0c0000")
+    hass.states.async_set(
+        "light.noma",
+        "on",
+        {
+            "rgb_color": (1, 2, 3),
+            "brightness": 50,
+            "supported_color_modes": ["rgb"],
+            "color_mode": "rgb",
+        },
+    )
+    hass.states.async_set("light.dead", "unavailable")
+    hass.states.async_set("light.all", "on", {"entity_id": ["light.g1", "light.g2"]})
+    await hass.async_start()
+    flows = hass.config_entries.flow
+    form = await flows.async_init(DOMAIN, context={"source": "user"})
+    assert form["type"] == "form", form
+    refused = await flows.async_configure(
+        form["flow_id"], {"lights": [], "teams": [], "field_goals": False}
+    )
+    assert refused["errors"] == {"lights": "no_light", "teams": "no_team"}
+    data = {
+        "lights": ["light.all", "light.noma", "light.dead"],
+        "phone": "notify.iphone",
+        "teams": ["Canadiens", "Bengals", "Bruins"],
+        "field_goals": False,
+        **answers,
+    }
+    done = await flows.async_configure(form["flow_id"], data)
+    assert done["type"] == "create_entry", done
+    await hass.async_block_till_done()
+    try:
+        yield w
+    finally:
+        await hass.async_stop(force=True)
+        await session.close()
+        await runner.cleanup()
+
+
+def run(scenario, tmp_path, monkeypatch, **answers):
+    async def go():
+        async with world(tmp_path, monkeypatch, **answers) as w:
+            await scenario(w)
+
+    asyncio.run(go())
+
+
+def looks(w):
+    keys = ("rgb_color", "brightness", "effect")
+    return {
+        s.entity_id: (s.state, *(s.attributes.get(k) for k in keys))
+        for s in w.hass.states.async_all("light")
+        if s.entity_id != "light.all"
+    }
+
+
+async def watch(w, team, score="0", eid="1"):
+    w.events = [event(TEAMS[team][2], score, eid=eid)]
+    await w.do("select", "select_option", "team", option=team)
+    await w.do("number", "set_value", "delay", value=0)
+    await w.until(lambda: w.manager.game and w.manager.game.state == "in")
+
+
+def test_goal_flashes_and_restores(tmp_path, monkeypatch):
+    async def scenario(w):
+        reg = er.async_get(w.hass)
+        assert reg.async_get("text.g1_scene").disabled_by is None
+        before = looks(w)
+        await watch(w, "Canadiens", "2")
+        await asyncio.sleep(0.3)
+        assert not w.scenes(), "the first score seen is not a goal"
+        assert w.state("sensor", "game") == "Match en cours"
+        w.events = [event("MTL", "3")]
+        await w.until(w.scenes)
+        await w.until(lambda: not w.manager._flash_lock.locked())
+        assert w.scenes() == [effects.CANADIENS_CODE]
+        rgb = {tuple(d["rgb_color"]) for n, d in w.calls if "rgb_color" in d}
+        assert {(0, 0, 255), (255, 255, 255), (0, 0, 0)} <= rgb
+        assert not any("light.dead" in str(d["entity_id"]) for _, d in w.calls)
+        await asyncio.sleep(0.2)
+        assert looks(w) == before
+        # A refused goal is silent, the next real one flashes.
+        w.calls.clear()
+        w.events = [event("MTL", "2")]
+        await asyncio.sleep(0.3)
+        assert not w.scenes()
+        w.events = [event("MTL", "3")]
+        await w.until(w.scenes)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_feed_hiccup_is_not_a_goal(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Canadiens", "3")
+        for score in ("0", "3", None, "3"):
+            w.events = [event("MTL", score)]
+            await asyncio.sleep(0.25)
+        assert not w.scenes()
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_overtime_goal_that_ends_the_game(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Canadiens", "2")
+        w.next = event("MTL", None, "pre", eid="2", hours=48)
+        w.events = [event("MTL", "3", "post")]
+        await w.until(w.scenes)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_football(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Bengals", "0")
+        for score in ("3", "4"):
+            w.events = [event("CIN", score)]
+            await asyncio.sleep(0.2)
+        assert not w.scenes()
+        w.events = [event("CIN", "10")]
+        await w.until(w.scenes)
+        assert "0012" in w.scenes()[0]
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_field_goals_when_asked(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Bengals", "0")
+        w.events = [event("CIN", "3")]
+        await w.until(w.scenes)
+
+    run(scenario, tmp_path, monkeypatch, field_goals=True)
+
+
+def test_changing_team_during_the_wait_cancels(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Canadiens", "0")
+        await w.do("number", "set_value", "delay", value=1)
+        w.events = [event("MTL", "1")]
+        await w.until(lambda: w.manager._goals)
+        await w.do("select", "select_option", "team", option="Aucun")
+        await asyncio.sleep(1.3)
+        assert not w.scenes()
+        asked = w.requests
+        await asyncio.sleep(0.3)
+        assert w.requests == asked, "nothing is read when no team is chosen"
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_test_button_and_every_mood(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        for mood in EFFECTS:
+            await w.do("select", "select_option", "effect", option=mood)
+            await w.do("button", "press", "test")
+            assert looks(w) == before
+        assert len(set(w.scenes())) == 4
+        assert w.messages == ["Canadiens : 3 ampoule(s)."] * 4
+        for light in ("g1", "g2", "noma"):
+            w.hass.states.async_set(f"light.{light}", "unavailable")
+        await w.do("button", "press", "test")
+        assert w.messages[-1] == "Aucune lumière disponible."
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_bulb_already_playing_its_own_scene(tmp_path, monkeypatch):
+    async def scenario(w):
+        s = w.hass.states.get("light.g1")
+        w.hass.states.async_set("light.g1", "on", {**s.attributes, "effect": "Scene"})
+        await w.do("button", "press", "test")
+        assert w.hass.states.get("text.g1_scene").state == "0c0000"
+        assert w.hass.states.get("light.g1").attributes["effect"] == "Scene"
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_calibration(tmp_path, monkeypatch):
+    async def scenario(w):
+        await w.do("button", "press", "calibrate")
+        assert "attends que le match commence" in w.messages[-1]
+        await watch(w, "Canadiens", "0")
+        await w.do("button", "press", "calibrate")
+        w.events = [event("MTL", "0", clock="19:55")]
+        await w.until(lambda: "19:55" in w.messages[-1])
+        await asyncio.sleep(1)
+        await w.do("button", "press", "calibrate")
+        await w.until(lambda: "réglé" in w.messages[-1])
+        assert w.state("number", "delay") == "11"
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_next_game_and_outage(tmp_path, monkeypatch):
+    async def scenario(w):
+        w.next = event("MTL", None, "pre", eid="7", hours=30)
+        await w.do("select", "select_option", "team", option="Canadiens")
+        await w.until(lambda: "Prochain" in w.state("sensor", "game"))
+        await w.until(lambda: w.messages and "Prochain" in w.messages[-1])
+        w.broken = True
+        await w.do("select", "select_option", "team", option="Bruins")
+        await w.until(lambda: "inaccessible" in w.state("sensor", "game"))
+        w.broken = False
+        w.events = [event("BOS")]
+        await w.until(lambda: w.state("sensor", "game") == "Match en cours")
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_outage_during_a_game_does_not_lose_the_goal(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Canadiens", "1")
+        w.broken = True
+        await w.until(lambda: "inaccessible" in w.state("sensor", "game"))
+        w.events = [event("MTL", "2")]
+        w.broken = False
+        await w.until(w.scenes, 12)
+
+    monkeypatch.setattr(manager, "ERROR_POLL", 0.05)
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_choices_survive_a_restart(tmp_path, monkeypatch):
+    async def scenario(w):
+        await w.until(lambda: w.manager.game is not None or w.requests)
+        assert w.state("select", "team") == "Bengals"
+        assert w.state("select", "effect") == "Party"
+        assert w.state("number", "delay") == "33"
+        await asyncio.sleep(0.2)
+        assert not w.messages
+
+    run(
+        scenario,
+        tmp_path,
+        monkeypatch,
+        restore={
+            "select.sport_lights_watching": "Bengals",
+            "select.sport_lights_effect": "Party",
+            "number.sport_lights_tv_delay": "33",
+        },
+    )
+
+
+def test_options_reload_and_removal(tmp_path, monkeypatch):
+    async def scenario(w):
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        await watch(w, "Canadiens")
+        form = await w.hass.config_entries.options.async_init(entry.entry_id)
+        await w.hass.config_entries.options.async_configure(
+            form["flow_id"],
+            {"lights": ["light.noma"], "teams": ["Oilers"], "field_goals": False},
+        )
+        await w.hass.async_block_till_done()
+        state = w.hass.states.get(w.eid("select", "team"))
+        assert state.attributes["options"] == ["Aucun", "Oilers"]
+        said = len(w.messages)
+        await w.do("button", "press", "test")
+        assert len(w.messages) == said, "the phone was cleared"
+        assert not w.scenes()
+        await w.hass.config_entries.async_remove(entry.entry_id)
+        asked = w.requests
+        await asyncio.sleep(0.3)
+        assert w.requests == asked
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_reload_during_a_flash_restores(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        await watch(w, "Canadiens")
+        w.events = [event("MTL", "1")]
+        await w.until(w.scenes)
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        await w.hass.config_entries.async_reload(entry.entry_id)
+        await asyncio.sleep(1.3)
+        assert looks(w) == before
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_effect_codes():
+    slow = "0c46460100f003e803e80000000046460100000000000003e803e8464601000003e803e800000000"
+    pal = effects.team_colors("Canadiens", [])
+    assert "0c" + "".join(effects._unit(c, 70, False) for c in pal) == slow
+    for team in TEAMS:
+        for mood in EFFECTS:
+            for reported in ([], ["000000"], ["002d62", "c8102e"], ["bad"]):
+                effect = effects.build(team, mood, reported)
+                assert (len(effect.code) - 2) % 26 == 0
+                assert effect.colors
+                assert (len(effect.code) - 2) // 26 <= 8
+
+
+def test_parser():
+    assert len(NHL) == 32 and len(NFL) == 32
+    old, new = event("MTL", "1", "post", "1", hours=-20), event("MTL", eid="2")
+    assert espn.parse_events([old, new], "MTL").game.event_id == "2"
+    odd = copy.deepcopy(new)
+    odd["competitions"][0]["competitors"][0]["score"] = {"value": 4.0}
+    assert espn.parse_events([odd], "MTL").game.score == 4
+    assert espn.parse_events(None, "MTL").game is None
+    assert espn.parse_events([{}], "MTL").game is None
+    try:
+        espn.parse_events(["?"], "MTL")
+    except espn.EspnError:
+        pass
+    else:
+        raise AssertionError("a strange answer must be reported as an ESPN error")

@@ -1,0 +1,79 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sport Lights",
+        "description": "Your lights flash when your team scores.",
+        "data": {
+          "lights": "Lights",
+          "phone": "Phone to notify",
+          "teams": "Your teams",
+          "field_goals": "Also flash for football field goals"
+        },
+        "data_description": {
+          "lights": "Bulbs or groups. For Globe bulbs, pick the Tuya Local ones.",
+          "phone": "Used by calibration and tests.",
+          "teams": "The ones to show in the list. You can add more later."
+        }
+      }
+    },
+    "error": {
+      "no_light": "Pick at least one light.",
+      "no_team": "Pick at least one team."
+    },
+    "abort": {
+      "single_instance_allowed": "Sport Lights is already installed."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Sport Lights",
+        "description": "Your lights flash when your team scores.",
+        "data": {
+          "lights": "Lights",
+          "phone": "Phone to notify",
+          "teams": "Your teams",
+          "field_goals": "Also flash for football field goals"
+        },
+        "data_description": {
+          "lights": "Bulbs or groups. For Globe bulbs, pick the Tuya Local ones.",
+          "phone": "Used by calibration and tests.",
+          "teams": "The ones to show in the list. You can add more later."
+        }
+      }
+    },
+    "error": {
+      "no_light": "Pick at least one light.",
+      "no_team": "Pick at least one team."
+    }
+  },
+  "entity": {
+    "select": {
+      "team": {
+        "name": "Watching"
+      },
+      "effect": {
+        "name": "Effect"
+      }
+    },
+    "number": {
+      "delay": {
+        "name": "TV delay"
+      }
+    },
+    "button": {
+      "calibrate": {
+        "name": "Calibrate"
+      },
+      "test": {
+        "name": "Test"
+      }
+    },
+    "sensor": {
+      "game": {
+        "name": "Game"
+      }
+    }
+  }
+}

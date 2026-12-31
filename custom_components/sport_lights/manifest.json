@@ -1,0 +1,14 @@
+{
+  "domain": "sport_lights",
+  "name": "Sport Lights",
+  "after_dependencies": ["group", "mobile_app", "tuya_local"],
+  "codeowners": ["@charlie2002-ca"],
+  "config_flow": true,
+  "documentation": "https://github.com/charlie2002-ca/sport-lights",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/charlie2002-ca/sport-lights/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "1.0.0"
+}

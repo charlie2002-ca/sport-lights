@@ -1,0 +1,79 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sport Lights",
+        "description": "Tes lumières flashent quand ton équipe marque.",
+        "data": {
+          "lights": "Lumières",
+          "phone": "Téléphone à aviser",
+          "teams": "Tes équipes",
+          "field_goals": "Flasher aussi pour les placements au football"
+        },
+        "data_description": {
+          "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
+          "phone": "Sert à la calibration et aux tests.",
+          "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard."
+        }
+      }
+    },
+    "error": {
+      "no_light": "Choisis au moins une lumière.",
+      "no_team": "Choisis au moins une équipe."
+    },
+    "abort": {
+      "single_instance_allowed": "Sport Lights est déjà installé."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Sport Lights",
+        "description": "Tes lumières flashent quand ton équipe marque.",
+        "data": {
+          "lights": "Lumières",
+          "phone": "Téléphone à aviser",
+          "teams": "Tes équipes",
+          "field_goals": "Flasher aussi pour les placements au football"
+        },
+        "data_description": {
+          "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
+          "phone": "Sert à la calibration et aux tests.",
+          "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard."
+        }
+      }
+    },
+    "error": {
+      "no_light": "Choisis au moins une lumière.",
+      "no_team": "Choisis au moins une équipe."
+    }
+  },
+  "entity": {
+    "select": {
+      "team": {
+        "name": "J'écoute"
+      },
+      "effect": {
+        "name": "Effet"
+      }
+    },
+    "number": {
+      "delay": {
+        "name": "Délai télé"
+      }
+    },
+    "button": {
+      "calibrate": {
+        "name": "Calibrer"
+      },
+      "test": {
+        "name": "Tester"
+      }
+    },
+    "sensor": {
+      "game": {
+        "name": "Match"
+      }
+    }
+  }
+}
