@@ -9,13 +9,15 @@
           "phone": "Phone to notify",
           "teams": "Your teams",
           "field_goals": "Also flash for football field goals",
-          "opponent_lights": "Opponent's lamps (ambience)"
+          "opponent_lights": "Opponent's lamps (ambience)",
+          "stop_after": "Stop following the team after the game"
         },
         "data_description": {
           "lights": "Bulbs or groups. For Globe bulbs, pick the Tuya Local ones.",
           "phone": "Used by calibration and tests.",
           "teams": "The ones to show in the list. You can add more later.",
-          "opponent_lights": "Optional. With the \"Les deux équipes\" ambience, these show the opponent's colours and the others your team's. Empty: every other lamp."
+          "opponent_lights": "Optional. With the \"Les deux équipes\" ambience, these show the opponent's colours and the others your team's. Empty: every other lamp.",
+          "stop_after": "Keeps the lights from coming on by themselves at the next game. Untick to follow your team at all times."
         }
       }
     },
@@ -37,13 +39,15 @@
           "phone": "Phone to notify",
           "teams": "Your teams",
           "field_goals": "Also flash for football field goals",
-          "opponent_lights": "Opponent's lamps (ambience)"
+          "opponent_lights": "Opponent's lamps (ambience)",
+          "stop_after": "Stop following the team after the game"
         },
         "data_description": {
           "lights": "Bulbs or groups. For Globe bulbs, pick the Tuya Local ones.",
           "phone": "Used by calibration and tests.",
           "teams": "The ones to show in the list. You can add more later.",
-          "opponent_lights": "Optional. With the \"Les deux équipes\" ambience, these show the opponent's colours and the others your team's. Empty: every other lamp."
+          "opponent_lights": "Optional. With the \"Les deux équipes\" ambience, these show the opponent's colours and the others your team's. Empty: every other lamp.",
+          "stop_after": "Keeps the lights from coming on by themselves at the next game. Untick to follow your team at all times."
         }
       }
     },

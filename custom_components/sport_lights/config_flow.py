@@ -10,6 +10,7 @@ from .const import (
     CONF_LIGHTS,
     CONF_OPPONENT_LIGHTS,
     CONF_PHONE,
+    CONF_STOP_AFTER,
     CONF_TEAMS,
     DEFAULT_TEAMS,
     DOMAIN,
@@ -48,6 +49,9 @@ def _schema(current: dict) -> vol.Schema:
             ),
             vol.Required(
                 CONF_FIELD_GOALS, default=current.get(CONF_FIELD_GOALS, False)
+            ): selector.BooleanSelector(),
+            vol.Required(
+                CONF_STOP_AFTER, default=current.get(CONF_STOP_AFTER, True)
             ): selector.BooleanSelector(),
         }
     )

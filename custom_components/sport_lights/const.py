@@ -7,6 +7,7 @@ CONF_PHONE = "phone"
 CONF_OPPONENT_LIGHTS = "opponent_lights"
 CONF_TEAMS = "teams"
 CONF_FIELD_GOALS = "field_goals"
+CONF_STOP_AFTER = "stop_after"
 
 NO_TEAM = "Aucun"
 DEFAULT_TEAMS = ["Canadiens", "Bengals"]
@@ -50,7 +51,7 @@ NHL = {
     "Kings": "LA",
     "Kraken": "SEA",
     "Lightning": "TB",
-    "Mammoth": "UTA",
+    "Mammoth": "UTAH",
     "Maple Leafs": "TOR",
     "Oilers": "EDM",
     "Panthers (Floride)": "FLA",
@@ -102,4 +103,15 @@ NFL = {
 # name -> (sport path, league path, abbreviation)
 TEAMS = {name: ("hockey", "nhl", abbr) for name, abbr in NHL.items()} | {
     name: ("football", "nfl", abbr) for name, abbr in NFL.items()
+}
+
+# Other spellings ESPN uses for a team, even between two of its own pages.
+ALIASES = {
+    "UTA": "UTAH",
+    "LAK": "LA",
+    "NJD": "NJ",
+    "SJS": "SJ",
+    "TBL": "TB",
+    "WAS": "WSH",
+    "JAC": "JAX",
 }

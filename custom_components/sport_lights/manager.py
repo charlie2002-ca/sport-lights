@@ -18,7 +18,6 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later
@@ -35,6 +34,7 @@ from .const import (
     CONF_LIGHTS,
     CONF_OPPONENT_LIGHTS,
     CONF_PHONE,
+    CONF_STOP_AFTER,
     CONF_TEAMS,
     DEFAULT_DELAY,
     DEFAULT_FADE_SPEED,
@@ -55,6 +55,8 @@ SOON_POLL = 20
 IDLE_POLL = 600
 ERROR_POLL = 60
 SOON = timedelta(minutes=10)
+STALE = timedelta(minutes=3)
+CALL_TIMEOUT = 15
 CALIBRATION_TIMEOUT = 180
 SCENE = "Scene"
 PREVIEW_SECONDS = 30
@@ -88,6 +90,7 @@ class SportLights:
         self.colors: list[str] = []
         self.reachable = True
         self.opponent_goals = False
+        self._read_at = dt_util.utcnow()
         self._best = {"own": 0, "opponent": 0}
         self._listeners: list[Callable[[], None]] = []
         self._timer: CALLBACK_TYPE | None = None
@@ -181,6 +184,9 @@ class SportLights:
             self._timer()
             self._timer = None
         self._changed()
+        if self._ending:
+            self._ending.cancel()
+            self._ending = None
         self.refresh_ambience()
         if team in TEAMS:
             self._spawn(self._first_look(team, announce), "team")
@@ -231,7 +237,7 @@ class SportLights:
                 snapshot = await espn.fetch(
                     async_get_clientsession(self.hass), *TEAMS[team], live_event=live
                 )
-            except espn.EspnError as err:
+            except Exception as err:  # noqa: BLE001 - whatever ESPN does, keep following
                 if self.reachable:
                     _LOGGER.warning("Cannot read the %s score: %s", team, err)
                 if team == self.team:
@@ -275,6 +281,10 @@ class SportLights:
     @callback
     def _update(self, snapshot: espn.Snapshot) -> None:
         old, new = self.game, snapshot.game
+        # After sleeping through part of a game, old goals are no news.
+        now = dt_util.utcnow()
+        stale = now - self._read_at > STALE
+        self._read_at = now
         self.game = new
         self.colors = snapshot.colors or self.colors
         if new is None:
@@ -291,13 +301,16 @@ class SportLights:
         for side in ("own", "opponent"):
             if before[side] is None or after[side] is None:
                 continue
-            if self._scored(before[side], after[side], self._best[side]) and (
-                side == "own" or self.opponent_goals
-            ):
-                task = self._spawn(self._goal(self.team, side == "opponent"), "goal")
-                self._goals.add(task)
-                task.add_done_callback(self._goals.discard)
+            wanted = not stale and (side == "own" or self.opponent_goals)
+            if wanted and self._scored(before[side], after[side], self._best[side]):
+                self._announce_goal(side == "opponent")
             self._best[side] = max(self._best[side], after[side])
+
+    @callback
+    def _announce_goal(self, opponent: bool) -> None:
+        task = self._spawn(self._goal(self.team, opponent), "goal")
+        self._goals.add(task)
+        task.add_done_callback(self._goals.discard)
 
     def _scored(self, before: int, after: int, best: int) -> bool:
         football = TEAMS[self.team][0] == "football"
@@ -376,9 +389,12 @@ class SportLights:
     async def _call(self, domain: str, service: str, data: dict) -> None:
         """Call an action; one failing bulb must not stop the others."""
         try:
-            await self.hass.services.async_call(domain, service, data, blocking=True)
-        except (HomeAssistantError, ValueError) as err:
-            _LOGGER.warning("%s.%s failed: %s", domain, service, err)
+            async with asyncio.timeout(CALL_TIMEOUT):
+                await self.hass.services.async_call(
+                    domain, service, data, blocking=True
+                )
+        except Exception as err:  # noqa: BLE001 - any bulb integration may raise anything
+            _LOGGER.warning("%s.%s failed: %r", domain, service, err)
 
     async def flash(
         self, team: str | None = None, colors_reported: list[str] | None = None
@@ -394,64 +410,54 @@ class SportLights:
                 team = self.team if known else (self.teams or DEFAULT_TEAMS)[0]
                 colors_reported = self.colors
             effect = build(team, self.effect, colors_reported or [])
-            scenes = [
-                light
-                for light, state in saved.items()
-                if SCENE in (state.attributes.get("effect_list") or [])
-            ]
+            scenes = list(snapshot.codes)
             colors = [light for light in saved if light not in scenes]
-            codes = snapshot.codes
             try:
-                await self._play(effect, scenes, list(codes.values()), colors)
+                await self._play(effect, snapshot.codes, colors)
             finally:
                 # Shielded so a reload in the middle never leaves bulbs flashing.
                 await asyncio.shield(
                     self.hass.async_create_task(self._restore(snapshot, scenes))
                 )
             message = f"{team} : {len(saved)} ampoule(s)."
-            if len(codes) < len(scenes):
+            if any(self._can_fade(light) for light in colors):
                 message += " Tuya Local se prépare encore, réessaie dans une minute."
             return message
 
     async def _play(
-        self, effect: Effect, scenes: list[str], texts: list[str], colors: list[str]
+        self, effect: Effect, scenes: dict[str, str], colors: list[str]
     ) -> None:
         end = time.monotonic() + FLASH_SECONDS
-        if texts:
-            await self._call(
-                "text", "set_value", {ATTR_ENTITY_ID: texts, "value": effect.code}
-            )
-        if scenes:
-            await self._call(
-                "light", "turn_on", {ATTR_ENTITY_ID: scenes, "effect": SCENE}
-            )
-        if colors:
-            steps = [
-                step
-                for color in effect.colors
-                for step in ([color, (0, 0, 0)] if effect.blackout else [color])
-            ]
-            await self._call(
-                "light",
-                "turn_on",
-                {
-                    ATTR_ENTITY_ID: colors,
-                    "rgb_color": list(effect.colors[0]),
-                    "brightness_pct": 100,
-                },
-            )
-            while time.monotonic() < end:
-                for step in steps:
-                    # Command and wait start together to keep an even rhythm.
-                    await asyncio.gather(
-                        self._call(
-                            "light",
-                            "turn_on",
-                            {ATTR_ENTITY_ID: colors, "rgb_color": list(step)},
-                        ),
-                        asyncio.sleep(effect.step),
-                    )
+        # Side by side, so that one brand never waits for the other.
+        await asyncio.gather(
+            self._play_scenes(effect, scenes), self._strobe(effect, colors, end)
+        )
         await asyncio.sleep(max(0, end - time.monotonic()))
+
+    async def _play_scenes(self, effect: Effect, scenes: dict[str, str]) -> None:
+        if scenes:
+            texts = {ATTR_ENTITY_ID: list(scenes.values()), "value": effect.code}
+            await self._call("text", "set_value", texts)
+            lights = {ATTR_ENTITY_ID: list(scenes), "effect": SCENE}
+            await self._call("light", "turn_on", lights)
+
+    async def _strobe(self, effect: Effect, colors: list[str], end: float) -> None:
+        if not colors:
+            return
+        steps = [
+            step
+            for color in effect.colors
+            for step in ([color, (0, 0, 0)] if effect.blackout else [color])
+        ]
+        first = {"rgb_color": list(effect.colors[0]), "brightness_pct": 100}
+        await self._call("light", "turn_on", {ATTR_ENTITY_ID: colors, **first})
+        while time.monotonic() < end:
+            for step in steps:
+                data = {ATTR_ENTITY_ID: colors, "rgb_color": list(step)}
+                # Command and wait start together to keep an even rhythm.
+                await asyncio.gather(
+                    self._call("light", "turn_on", data), asyncio.sleep(effect.step)
+                )
 
     def _capture(self, lights: list[str]) -> Saved:
         """Note how the available lights are."""
@@ -501,19 +507,18 @@ class SportLights:
             await self._call(
                 "light", "turn_on", {ATTR_ENTITY_ID: replay, "effect": SCENE}
             )
-        await async_reproduce_state(
-            self.hass,
-            [state for light, state in saved.states.items() if light not in replay],
-        )
+        steady = [state for light, state in saved.states.items() if light not in replay]
+        try:
+            async with asyncio.timeout(CALL_TIMEOUT):
+                await async_reproduce_state(self.hass, steady)
+        except Exception as err:  # noqa: BLE001 - as in _call
+            _LOGGER.warning("Lights not fully restored: %r", err)
 
     # Ambience
 
     @callback
     def refresh_ambience(self) -> None:
         """Apply a choice just made."""
-        if self._ending:
-            self._ending.cancel()
-            self._ending = None
         self._spawn(self._sync_ambience(), "ambience")
 
     @callback
@@ -521,14 +526,21 @@ class SportLights:
         """Keep up with the game after a reading."""
         if ended:
             # Lights going back early would give the ending away.
-            self._ending = self._spawn(self._sync_ambience(self.delay + 2), "ending")
+            self._ending = self._spawn(self._after_game(), "ending")
         elif (self._ending is None or self._ending.done()) and (
             self.ambience != AMBIENCE_NONE or self._ambient
         ):
             self._spawn(self._sync_ambience(), "ambience")
 
-    async def _sync_ambience(self, wait: float = 0) -> None:
-        await asyncio.sleep(wait)
+    async def _after_game(self) -> None:
+        """Once the TV shows the end, put everything away."""
+        await asyncio.sleep(self.delay + 2)
+        await self._sync_ambience()
+        if self.config.get(CONF_STOP_AFTER, True) and not self._live:
+            self._ending = None  # choosing cancels it, and this is it
+            self.choose(NO_TEAM)
+
+    async def _sync_ambience(self) -> None:
         async with self._flash_lock:
             if not self._started:
                 return
@@ -557,14 +569,15 @@ class SportLights:
         chosen = set(self._expand(self.config.get(CONF_OPPONENT_LIGHTS) or []))
         both = len(self._scheme[0]) == 2
         result: dict[str, tuple[int, int]] = {}
-        for kind in (True, False):
-            ranks = [0, 0]
-            for i, light in enumerate(b for b in bulbs if (b in fading) == kind):
-                side = 0
-                if both:
-                    side = int(light in chosen) if chosen else i % 2
-                result[light] = (side, ranks[side])
-                ranks[side] += 1
+        ranks: dict[tuple[bool, int], int] = {}
+        # Bulbs that fade first, so both teams show with one of each kind.
+        for i, light in enumerate(sorted(bulbs, key=lambda b: b not in fading)):
+            side = 0
+            if both:
+                side = int(light in chosen) if chosen else i % 2
+            kind = (light in fading, side)
+            result[light] = (side, ranks.get(kind, 0))
+            ranks[kind] = result[light][1] + 1
         return result
 
     async def _paint(self) -> None:

@@ -9,13 +9,15 @@
           "phone": "Téléphone à aviser",
           "teams": "Tes équipes",
           "field_goals": "Flasher aussi pour les placements au football",
-          "opponent_lights": "Lampes de l'adversaire (ambiance)"
+          "opponent_lights": "Lampes de l'adversaire (ambiance)",
+          "stop_after": "Remettre « J'écoute » à « Aucun » après le match"
         },
         "data_description": {
           "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
           "phone": "Sert à la calibration et aux tests.",
           "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard.",
-          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux."
+          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux.",
+          "stop_after": "Évite que les lumières s'allument toutes seules au prochain match. Décoche pour suivre ton équipe en tout temps."
         }
       }
     },
@@ -37,13 +39,15 @@
           "phone": "Téléphone à aviser",
           "teams": "Tes équipes",
           "field_goals": "Flasher aussi pour les placements au football",
-          "opponent_lights": "Lampes de l'adversaire (ambiance)"
+          "opponent_lights": "Lampes de l'adversaire (ambiance)",
+          "stop_after": "Remettre « J'écoute » à « Aucun » après le match"
         },
         "data_description": {
           "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
           "phone": "Sert à la calibration et aux tests.",
           "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard.",
-          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux."
+          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux.",
+          "stop_after": "Évite que les lumières s'allument toutes seules au prochain match. Décoche pour suivre ton équipe en tout temps."
         }
       }
     },

@@ -1,0 +1,44 @@
+{
+  "entity": {
+    "select": {
+      "team": {
+        "default": "mdi:television-play"
+      },
+      "effect": {
+        "default": "mdi:alarm-light"
+      },
+      "ambience": {
+        "default": "mdi:palette"
+      }
+    },
+    "number": {
+      "delay": {
+        "default": "mdi:timer-sand"
+      },
+      "fade_speed": {
+        "default": "mdi:speedometer-slow"
+      }
+    },
+    "button": {
+      "calibrate": {
+        "default": "mdi:timer-check"
+      },
+      "test": {
+        "default": "mdi:hockey-puck"
+      },
+      "test_ambience": {
+        "default": "mdi:lightbulb-group"
+      }
+    },
+    "sensor": {
+      "game": {
+        "default": "mdi:scoreboard"
+      }
+    },
+    "switch": {
+      "opponent": {
+        "default": "mdi:account-switch"
+      }
+    }
+  }
+}

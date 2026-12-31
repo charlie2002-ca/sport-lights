@@ -73,6 +73,7 @@ class World:
         self.events = []
         self.next = None
         self.broken = False
+        self.single = None
         self.requests = 0
         self.calls = []
         self.messages = []
@@ -83,6 +84,10 @@ class World:
             return web.Response(status=500)
         if request.path.endswith("/scoreboard"):
             return web.json_response({"events": self.events})
+        if "/scoreboard/" in request.path:
+            if self.single is None:
+                return web.Response(status=404)
+            return web.json_response(self.single)
         abbr = request.path.rsplit("/", 1)[1].upper()
         nxt = [self.next] if self.next else []
         return web.json_response(
@@ -381,7 +386,7 @@ def test_opponent_goals_only_when_asked(tmp_path, monkeypatch):
         before = looks(w)
         score("0", "2")
         await w.until(w.scenes)
-        gold = effects.build("Bruins", "Équipe", ["ffb81c"]).code
+        gold = effects.build("Bruins", "Équipe", []).code
         assert w.scenes() == [gold]
         await w.until(lambda: not w.manager._flash_lock.locked())
         await asyncio.sleep(0.2)
@@ -497,7 +502,7 @@ def test_ambience_places_teams_and_dominant_colours(tmp_path, monkeypatch):
         # Without a scene engine: one main colour each.
         assert color(w, "noma") == (255, 0, 0)
         assert color(w, "dead") == (0, 0, 255)
-        assert color(w, "extra")[2] == 28
+        assert color(w, "extra")[0] == 255 and color(w, "extra")[2] < 40
 
     def bulbs(hass):
         for light in ("dead", "extra"):
@@ -611,6 +616,102 @@ def test_ambience_button_during_a_game(tmp_path, monkeypatch):
         assert looks(w) == before
 
     run(scenario, tmp_path, monkeypatch)
+
+
+def test_choice_goes_back_to_none_after_the_game(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Canadiens", "2")
+        w.next = event("MTL", None, "pre", eid="2", hours=48)
+        w.events = [event("MTL", "3", "post")]
+        await w.until(w.scenes)
+        assert w.state("select", "team") == "Canadiens", "not before the TV shows it"
+        await w.until(lambda: w.state("select", "team") == "Aucun", 6)
+        assert not w.manager._goals and w.manager._timer is None
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_choice_kept_when_asked(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Canadiens", "2")
+        w.next = event("MTL", None, "pre", eid="2", hours=48)
+        w.events = [event("MTL", "2", "post")]
+        await w.until(lambda: w.manager._ending)
+        await w.until(lambda: w.manager._ending.done())
+        assert w.state("select", "team") == "Canadiens"
+
+    run(scenario, tmp_path, monkeypatch, stop_after=False)
+
+
+def test_board_moving_to_the_next_day_keeps_the_game(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Canadiens", "2")
+        w.next = event("MTL", None, "pre", eid="2", hours=20)
+        w.single = event("MTL", "2")
+        w.events = [event("BOS", eid="9", hours=20, state="pre")]
+        await asyncio.sleep(0.3)
+        assert "Match en cours" in w.state("sensor", "game")
+        w.single = event("MTL", "3", "post")
+        await w.until(w.scenes)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_goals_from_a_long_sleep_are_old_news(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Canadiens", "1")
+        w.manager._read_at -= timedelta(hours=1)
+        w.events = [event("MTL", "4")]
+        await asyncio.sleep(0.4)
+        assert not w.scenes()
+        w.events = [event("MTL", "5")]
+        await w.until(w.scenes)
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_utah_under_both_its_names(tmp_path, monkeypatch):
+    async def scenario(w):
+        await watch(w, "Mammoth")
+        for i, abbr in enumerate(("UTA", "UTAH"), 1):
+            w.events = [event(abbr, str(i))]
+            await w.until(lambda i=i: len(w.scenes()) == i, 6)
+        assert TEAMS["Mammoth"][2] == "UTAH"
+
+    run(scenario, tmp_path, monkeypatch, teams=["Mammoth"])
+
+
+def test_a_failing_bulb_does_not_spoil_the_rest(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        service = w.service
+
+        async def broken(call):
+            if "light.noma" in call.data["entity_id"]:
+                raise RuntimeError("bulb integration bug")
+            await service(call)
+
+        w.hass.services.async_register("light", "turn_on", broken)
+        await w.do("button", "press", "test")
+        assert effects.CANADIENS_CODE in w.scenes()
+        assert looks(w)["light.g1"] == before["light.g1"]
+        await w.do("button", "press", "test")
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_one_globe_and_one_noma_show_both_teams(tmp_path, monkeypatch):
+    async def scenario(w):
+        w.next = event("MTL", None, "pre", hours=5, other=("BOS", None, None))
+        await w.do("select", "select_option", "ambience", option="Les deux équipes")
+        await w.do("select", "select_option", "team", option="Canadiens")
+        await w.until(lambda: w.manager.opponent == "Bruins")
+        await w.do("button", "press", "test_ambience")
+        await w.until(lambda: fading(w, "g1") and color(w, "noma") != (1, 2, 3))
+        assert "00f0" in text(w, "g1")
+        assert color(w, "noma")[0] == 255 and color(w, "noma")[2] < 40
+
+    run(scenario, tmp_path, monkeypatch, lights=["light.noma", "light.g1"])
 
 
 def test_football(tmp_path, monkeypatch):
@@ -811,14 +912,20 @@ def test_ambience_colours():
     assert bengals[0][0] == 255 and bengals[1] == (255, 255, 255)
 
 
-def test_every_team_has_distinct_colours():
-    # Shades reported by ESPN: twins count once, black and grey never do.
-    assert len(effects.ambience("Chiefs", ["be1415", "e31837"])) == 2
-    assert len(effects.ambience("Titans", ["2f95dd", "4b92db"])) == 2
-    assert len(effects.ambience("Bills", ["04407f", "c60c30"])) == 3
-    for team in ("Bears", "Falcons", "Saints"):
-        first, second = effects.dominants(team, effects.ambience(team, ["000000"]))
-        assert first != second and first != (255, 255, 255)
+def test_every_team_has_its_colours():
+    for team in TEAMS:
+        palette = effects.ambience(team, [])
+        if team in ("Kings", "Raiders"):  # black and silver
+            assert palette == [effects.WHITE]
+            continue
+        first, second = effects.dominants(team, palette)
+        assert first != second and first != (255, 255, 255), team
+        hues = [color[0] for color in palette if color != effects.WHITE]
+        assert len(hues) == 1 or effects._hue_gap(*hues) >= 20, team
+    # A team we do not know uses what ESPN says, twins and black left out.
+    assert len(effects.ambience("?", ["2f95dd", "4b92db"])) == 2
+    assert len(effects.ambience("?", ["04407f", "c60c30"])) == 3
+    assert effects.ambience("?", ["000000"]) == [effects.WHITE]
 
 
 def test_parser():

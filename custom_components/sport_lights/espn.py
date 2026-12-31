@@ -7,6 +7,8 @@ from datetime import datetime
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
+from .const import ALIASES
+
 BASE = "https://site.api.espn.com/apis/site/v2/sports"
 TIMEOUT = ClientTimeout(total=10)
 
@@ -59,11 +61,15 @@ def _colors(team: dict) -> list[str]:
     return [team[key] for key in ("color", "alternateColor") if team.get(key)]
 
 
+def _abbr(team: dict) -> str | None:
+    abbr = team.get("abbreviation")
+    return ALIASES.get(abbr, abbr)
+
+
 def _opponent(sides: list, own: dict) -> Opponent | None:
     for side in sides:
         team = side.get("team") or {}
-        if side is not own and team.get("abbreviation"):
-            abbr = team["abbreviation"]
+        if side is not own and (abbr := _abbr(team)):
             name = team.get("shortDisplayName") or team.get("displayName") or abbr
             return Opponent(abbr, name, _score(side.get("score")), _colors(team))
     return None
@@ -84,7 +90,7 @@ def _parse(events, abbr: str) -> Snapshot:
             sides = competition.get("competitors") or []
             for side in sides:
                 team = side.get("team") or {}
-                if team.get("abbreviation") != abbr:
+                if _abbr(team) != abbr:
                     continue
                 status = competition.get("status") or event.get("status") or {}
                 try:
@@ -144,13 +150,24 @@ async def fetch(
         snapshot.game.state != "post" or snapshot.game.event_id == live_event
     ):
         return snapshot
+    if live_event:
+        # The board moved on to the next day before the game was over.
+        try:
+            event = await _get(session, f"{root}/scoreboard/{live_event}")
+            followed = parse_events([event], abbr)
+        except EspnError:
+            followed = Snapshot()
+        if followed.game is not None:
+            return followed
     # Not on today's board: the team page knows the next game and the colours.
     try:
-        team = (await _get(session, f"{root}/teams/{abbr.lower()}")).get("team") or {}
+        team = (await _get(session, f"{root}/teams/{abbr.lower()}")).get("team")
     except EspnError:
         if snapshot.game is not None:
             return snapshot
         raise
+    if not isinstance(team, dict):
+        raise EspnError("unexpected team page")
     upcoming = parse_events(team.get("nextEvent"), abbr)
     colors = snapshot.colors or upcoming.colors or _colors(team)
     game = upcoming.game if upcoming.game else snapshot.game

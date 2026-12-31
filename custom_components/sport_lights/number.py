@@ -1,7 +1,7 @@
 """TV delay and fading speed."""
 
 from homeassistant.components.number import NumberMode, RestoreNumber
-from homeassistant.const import UnitOfTime
+from homeassistant.const import EntityCategory, UnitOfTime
 
 from .const import MAX_DELAY
 from .entity import SportLightsEntity
@@ -14,6 +14,8 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
 class DelayNumber(SportLightsEntity, RestoreNumber):
     """How far the TV is behind the live score."""
+
+    _attr_entity_category = EntityCategory.CONFIG
 
     _attr_native_min_value = 0
     _attr_native_max_value = MAX_DELAY
@@ -38,6 +40,8 @@ class DelayNumber(SportLightsEntity, RestoreNumber):
 
 class FadeSpeed(SportLightsEntity, RestoreNumber):
     """How fast scene bulbs fade between team colours; low is slow."""
+
+    _attr_entity_category = EntityCategory.CONFIG
 
     _attr_native_min_value = 1
     _attr_native_max_value = 100

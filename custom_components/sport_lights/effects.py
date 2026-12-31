@@ -5,6 +5,7 @@ from __future__ import annotations
 import colorsys
 from dataclasses import dataclass
 
+from .colors import COLORS
 from .const import EFFECT_CALM, EFFECT_GOAL_LIGHT, EFFECT_PARTY
 
 # The ambiance captured from the owner's bulb, kept byte for byte.
@@ -47,13 +48,10 @@ def _to_rgb(color) -> RGB:
     return (round(r * 255), round(g * 255), round(b * 255))
 
 
-# Teams whose colours are chosen here: ESPN gives them only black, or one shade.
+# Tuned by eye on real bulbs; the Canadiens' order is the owner's own ambiance.
 OWN_COLORS = {
     "Canadiens": [(240, 1000), WHITE, (0, 1000)],
     "Bengals": [(18, 1000), DARK, WHITE, DARK],
-    "Bears": [(218, 1000), (18, 1000), WHITE],
-    "Falcons": [(350, 1000), DARK, WHITE, DARK],
-    "Saints": [(42, 850), DARK, WHITE, DARK],
 }
 
 
@@ -67,7 +65,7 @@ def team_colors(name: str, reported: list[str]) -> list:
     if name in OWN_COLORS:
         return list(OWN_COLORS[name])
     bright, dark = [], False
-    for value in reported:
+    for value in COLORS.get(name, reported):
         try:
             r, g, b = bytes.fromhex(value.lstrip("#"))
         except (ValueError, AttributeError):
@@ -76,7 +74,12 @@ def team_colors(name: str, reported: list[str]) -> list:
         if brightness < 0.16:
             dark = True
         elif saturation >= 0.25:
-            color = (round(hue * 360) % 360, max(850, round(saturation * 1000)))
+            degrees = round(hue * 360) % 360
+            if 200 <= degrees < 230 and brightness < 0.6:
+                degrees = 230  # navy at full brightness would look sky blue
+            elif degrees >= 344 or degrees <= 5:
+                degrees = 0  # and crimson would look pink
+            color = (degrees, max(850, round(saturation * 1000)))
             # Two shades of one colour look the same on a bulb.
             if all(_hue_gap(color[0], other[0]) >= 20 for other in bright):
                 bright.append(color)
