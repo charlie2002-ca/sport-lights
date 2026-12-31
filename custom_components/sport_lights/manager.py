@@ -33,9 +33,11 @@ from .const import (
     CALIBRATION_MARGIN,
     CONF_FIELD_GOALS,
     CONF_LIGHTS,
+    CONF_OPPONENT_LIGHTS,
     CONF_PHONE,
     CONF_TEAMS,
     DEFAULT_DELAY,
+    DEFAULT_FADE_SPEED,
     DEFAULT_TEAMS,
     DOMAIN,
     EFFECT_TEAM,
@@ -44,7 +46,7 @@ from .const import (
     NO_TEAM,
     TEAMS,
 )
-from .effects import Effect, ambience, build, spread
+from .effects import Effect, ambience, build, dominants, fade
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,7 +57,7 @@ ERROR_POLL = 60
 SOON = timedelta(minutes=10)
 CALIBRATION_TIMEOUT = 180
 SCENE = "Scene"
-PREVIEW_SECONDS = 5
+PREVIEW_SECONDS = 8
 AMBIENCE_BRIGHTNESS = 50
 
 
@@ -97,8 +99,10 @@ class SportLights:
         self._pressed = asyncio.Event()
         self._calibration: asyncio.Task | None = None
         self.ambience = AMBIENCE_NONE
+        self.fade_speed = DEFAULT_FADE_SPEED
         self._started = False
         self._looked = False
+        self._previewing = False
         self._ambient: Saved | None = None
         self._painted: set[str] = set()
         self._scheme: tuple | None = None
@@ -318,9 +322,18 @@ class SportLights:
     # Lights
 
     def _bulbs(self) -> list[str]:
-        """Return the chosen bulbs, with groups replaced by their members."""
+        """Return every chosen bulb."""
+        return self._expand(
+            [
+                *self.config.get(CONF_LIGHTS, []),
+                *(self.config.get(CONF_OPPONENT_LIGHTS) or []),
+            ]
+        )
+
+    def _expand(self, lights: list[str]) -> list[str]:
+        """Replace groups by their members."""
         bulbs: list[str] = []
-        pending = list(self.config.get(CONF_LIGHTS, []))
+        pending = list(lights)
         seen: set[str] = set()
         while pending:
             entity_id = pending.pop(0)
@@ -524,15 +537,33 @@ class SportLights:
                 if self._live:
                     await self._paint()
                     return
+                if self._previewing:
+                    return  # the test puts the lights back itself
             await self._end_ambience()
 
     def _ambience_scheme(self) -> tuple:
         known = self.team in TEAMS
         team = self.team if known else (self.teams or DEFAULT_TEAMS)[0]
-        own, other = ambience(team, self.colors), []
+        sides = [(team, ambience(team, self.colors))]
         if self.ambience == AMBIENCE_BOTH and self.opponent:
-            other = ambience(self.opponent, self.game.opponent.colors)
-        return own, other
+            reported = self.game.opponent.colors
+            sides.append((self.opponent, ambience(self.opponent, reported)))
+        return sides, self.fade_speed
+
+    def _ambience_sides(self, bulbs: list[str], fading: set[str]) -> dict:
+        """Give each bulb its side and its rank among that side's like bulbs."""
+        chosen = set(self._expand(self.config.get(CONF_OPPONENT_LIGHTS) or []))
+        both = len(self._scheme[0]) == 2
+        result: dict[str, tuple[int, int]] = {}
+        for kind in (True, False):
+            ranks = [0, 0]
+            for i, light in enumerate(b for b in bulbs if (b in fading) == kind):
+                side = 0
+                if both:
+                    side = int(light in chosen) if chosen else i % 2
+                result[light] = (side, ranks[side])
+                ranks[side] += 1
+        return result
 
     async def _paint(self) -> None:
         """Colour the bulbs once each, so a change made by hand is kept."""
@@ -561,24 +592,48 @@ class SportLights:
                 }
             )
         self._painted.update(now.states)
-        playing = [
+        # Bulbs with their own scene engine fade; the others hold one colour.
+        fading = {light for light in bulbs if self._can_fade(light)}
+        ranks = self._ambience_sides(bulbs, fading)
+        sides, speed = scheme
+        leaving = [
             light
             for light, state in now.states.items()
-            if state.attributes.get("effect") == SCENE
+            if light not in now.codes and state.attributes.get("effect") == SCENE
         ]
-        if playing:
+        if leaving:
             # Tuya Local only leaves a scene for a colour by way of off.
-            await self._call("light", "turn_off", {ATTR_ENTITY_ID: playing})
+            await self._call("light", "turn_off", {ATTR_ENTITY_ID: leaving})
             await asyncio.sleep(1)
         calls = []
-        for light, color in zip(bulbs, spread(len(bulbs), *scheme), strict=True):
-            if light not in now.states:
+        for light, state in now.states.items():
+            side, rank = ranks[light]
+            team, palette = sides[side]
+            if light in now.codes and len(palette) > 1:
+                was = self._ambient.states[light]
+                level = round((was.attributes.get("brightness") or 128) / 255 * 1000)
+                code = fade(palette, speed, level)
+                calls.append(self._play_scene(light, now.codes[light], code))
                 continue
-            data = {ATTR_ENTITY_ID: light, "rgb_color": list(color)}
-            if now.states[light].state != STATE_ON:
+            colors = dominants(team, palette)
+            data = {
+                ATTR_ENTITY_ID: light,
+                "rgb_color": list(colors[rank % len(colors)]),
+            }
+            if state.state != STATE_ON:
                 data["brightness_pct"] = AMBIENCE_BRIGHTNESS
             calls.append(self._call("light", "turn_on", data))
         await asyncio.gather(*calls)
+
+    def _can_fade(self, light: str) -> bool:
+        state = self.hass.states.get(light)
+        if state and SCENE in (state.attributes.get("effect_list") or []):
+            return True
+        return self._scene_code_entity(light) is not None
+
+    async def _play_scene(self, light: str, text: str, code: str) -> None:
+        await self._call("text", "set_value", {ATTR_ENTITY_ID: text, "value": code})
+        await self._call("light", "turn_on", {ATTR_ENTITY_ID: light, "effect": SCENE})
 
     async def _end_ambience(self) -> None:
         """Put the bulbs back as they were before the ambience."""
@@ -601,15 +656,23 @@ class SportLights:
     # Buttons
 
     async def test(self) -> None:
-        """Flash now, show the ambience, and report on the phone."""
-        message = await self.flash()
-        async with self._flash_lock:
-            if self.ambience != AMBIENCE_NONE and self._ambient is None:
-                try:
+        """Show the effect as during a game, and report on the phone."""
+        preview = self.ambience != AMBIENCE_NONE and self._ambient is None
+        self._previewing = self._previewing or preview
+        try:
+            if preview:
+                async with self._flash_lock:
                     await self._paint()
                     await asyncio.sleep(PREVIEW_SECONDS)
-                finally:
-                    await self._end_ambience()
+            message = await self.flash()
+            if preview:
+                await asyncio.sleep(PREVIEW_SECONDS)
+        finally:
+            if preview:
+                self._previewing = False
+                async with self._flash_lock:
+                    if not self._live:
+                        await self._end_ambience()
         await self.notify("Test", message)
 
     async def calibrate(self) -> None:

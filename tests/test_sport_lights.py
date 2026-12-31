@@ -141,7 +141,7 @@ class World:
 
 
 @asynccontextmanager
-async def world(tmp_path, monkeypatch, restore=None, **answers):
+async def world(tmp_path, monkeypatch, restore=None, setup=None, **answers):
     """Start a core, add the integration through its form, and clean up."""
     (tmp_path / "custom_components").mkdir()
     (tmp_path / "custom_components" / DOMAIN).symlink_to(
@@ -256,6 +256,8 @@ async def world(tmp_path, monkeypatch, restore=None, **answers):
     )
     hass.states.async_set("light.dead", "unavailable")
     hass.states.async_set("light.all", "on", {"entity_id": ["light.g1", "light.g2"]})
+    if setup:
+        setup(hass)
     await hass.async_start()
     flows = hass.config_entries.flow
     form = await flows.async_init(DOMAIN, context={"source": "user"})
@@ -411,9 +413,16 @@ def color(w, light):
     return w.hass.states.get(f"light.{light}").attributes["rgb_color"]
 
 
+def text(w, bulb):
+    return w.hass.states.get(f"text.{bulb}_scene").state
+
+
+def fading(w, bulb):
+    return w.hass.states.get(f"light.{bulb}").attributes["effect"] == "Scene"
+
+
 def test_ambience_during_the_game(tmp_path, monkeypatch):
     async def scenario(w):
-        blue, red = (0, 0, 255), (255, 0, 0)
         # One bulb starts off, another in its own scene.
         old = w.hass.states.get("light.g1")
         w.hass.states.async_set("light.g1", "on", {**old.attributes, "effect": "Scene"})
@@ -436,37 +445,71 @@ def test_ambience_during_the_game(tmp_path, monkeypatch):
         play()
         await w.do("number", "set_value", "delay", value=0)
         await w.do("select", "select_option", "team", option="Canadiens")
-        await w.until(lambda: color(w, "noma") == red)
-        assert (color(w, "g1"), color(w, "g2")) == (red, blue)
-        assert not w.scenes(), "steady light, no flash"
+        await w.until(lambda: color(w, "noma") == (255, 0, 0) and fading(w, "g2"))
+        # Blue, real white, red, in gradient mode, slow, at the bulb's own level.
+        habs = (
+            "0c0a0a0200f003e801610000000" + "00a0a02000000000000016103e8"
+            "0a0a02000003e8016100000000"
+        )
+        assert text(w, "g1") == text(w, "g2") == habs
         assert w.hass.states.get("light.noma").state == "on"
+        await w.do("number", "set_value", "fade_speed", value=3)
+        await w.until(lambda: text(w, "g2") == habs.replace("0a0a02", "030302"))
 
         await w.do("select", "select_option", "ambience", option="Les deux équipes")
-        await w.until(lambda: color(w, "g2")[2] == 28)
-        assert color(w, "noma") == red and color(w, "g1") == blue
+        await w.until(lambda: "0029" in text(w, "g2"))
+        assert "00f0" in text(w, "g1") and color(w, "noma") == (255, 0, 0)
 
         # A goal flashes, then the ambience comes back.
-        during = looks(w)
+        during, codes = looks(w), (text(w, "g1"), text(w, "g2"))
+        w.calls.clear()
         play("1")
-        await w.until(w.scenes)
+        await w.until(lambda: effects.CANADIENS_CODE in w.scenes())
         await w.until(lambda: not w.manager._flash_lock.locked())
         await asyncio.sleep(0.2)
-        assert looks(w) == during
+        assert looks(w) == during and (text(w, "g1"), text(w, "g2")) == codes
 
         # The end waits for the TV, then everything is as before.
         play("1", "post")
-        await w.until(lambda: w.state("sensor", "game") != "Match en cours")
+        await w.until(lambda: "Match en cours" not in w.state("sensor", "game"))
         await asyncio.sleep(0.5)
         assert looks(w) == during
         await w.until(lambda: w.manager._ambient is None, 6)
-        # An unlit bulb or one in a scene has no colour to give back.
         after = looks(w)
         assert after["light.g2"] == before["light.g2"]
-        assert after["light.g1"][0] == "on" and after["light.g1"][3] == "Scene"
+        assert after["light.g1"] == before["light.g1"]
+        assert text(w, "g1") == "0c0000"
+        # An unlit bulb has no colour to give back.
         assert after["light.noma"][0] == "off"
-        assert w.hass.states.get("text.g1_scene").state == "0c0000"
 
     run(scenario, tmp_path, monkeypatch)
+
+
+def test_ambience_places_teams_and_dominant_colours(tmp_path, monkeypatch):
+    async def scenario(w):
+        w.events = [event("MTL", other=("BOS", "0", "ffb81c"))]
+        await w.do("select", "select_option", "ambience", option="Les deux équipes")
+        await w.do("select", "select_option", "team", option="Canadiens")
+        await w.until(lambda: fading(w, "g1") and color(w, "dead") != (5, 5, 5))
+        await asyncio.sleep(0.2)
+        # Chosen lamps are the opponent's, and only those.
+        assert "0029" in text(w, "g2") and "00f0" in text(w, "g1")
+        # Without a scene engine: one main colour each.
+        assert color(w, "noma") == (255, 0, 0)
+        assert color(w, "dead") == (0, 0, 255)
+        assert color(w, "extra")[2] == 28
+
+    def bulbs(hass):
+        for light in ("dead", "extra"):
+            hass.states.async_set(f"light.{light}", "on", {"rgb_color": (5, 5, 5)})
+
+    run(
+        scenario,
+        tmp_path,
+        monkeypatch,
+        setup=bulbs,
+        opponent_lights=["light.g2", "light.extra"],
+    )
 
 
 def test_ambience_stops_on_request(tmp_path, monkeypatch):
@@ -529,10 +572,10 @@ def test_ambience_reaches_a_late_bulb_and_the_test_button(tmp_path, monkeypatch)
         await w.do("select", "select_option", "ambience", option="Mon équipe")
         await w.do("button", "press", "test")
         assert looks(w) == before
-        assert any(
-            d.get("entity_id") == "light.g1" and d.get("rgb_color") == [255, 0, 0]
-            for _, d in w.calls
-        )
+        codes = w.scenes()
+        # Fade, flash, fade again: the same path as a goal.
+        assert codes.index(effects.CANADIENS_CODE) in (1, 2)
+        assert codes[0][2:8] == codes[-1][2:8] == "0a0a02"
         await watch(w, "Canadiens")
         await w.until(lambda: color(w, "noma") == (255, 0, 0))
         w.hass.states.async_set("light.dead", "on", {"rgb_color": (5, 5, 5)})
@@ -725,6 +768,18 @@ def test_effect_codes():
                 assert (len(effect.code) - 2) % 26 == 0
                 assert effect.colors
                 assert (len(effect.code) - 2) // 26 <= 8
+
+
+def test_ambience_colours():
+    for team in TEAMS:
+        for reported in ([], ["000000"], ["002d62", "c8102e"], ["bad"]):
+            palette = effects.ambience(team, reported)
+            assert effects.DARK not in palette
+            assert 1 <= len(effects.dominants(team, palette)) <= 2
+            code = effects.fade(palette, 1, 5000)
+            assert (len(code) - 2) % 26 == 0 and len(code) <= 210
+    bengals = effects.dominants("Bengals", effects.ambience("Bengals", []))
+    assert bengals[0][0] == 255 and bengals[1] == (255, 255, 255)
 
 
 def test_parser():

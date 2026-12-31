@@ -8,12 +8,14 @@
           "lights": "Lights",
           "phone": "Phone to notify",
           "teams": "Your teams",
-          "field_goals": "Also flash for football field goals"
+          "field_goals": "Also flash for football field goals",
+          "opponent_lights": "Opponent's lamps (ambience)"
         },
         "data_description": {
           "lights": "Bulbs or groups. For Globe bulbs, pick the Tuya Local ones.",
           "phone": "Used by calibration and tests.",
-          "teams": "The ones to show in the list. You can add more later."
+          "teams": "The ones to show in the list. You can add more later.",
+          "opponent_lights": "Optional. With the \"Les deux équipes\" ambience, these show the opponent's colours and the others your team's. Empty: every other lamp."
         }
       }
     },
@@ -34,12 +36,14 @@
           "lights": "Lights",
           "phone": "Phone to notify",
           "teams": "Your teams",
-          "field_goals": "Also flash for football field goals"
+          "field_goals": "Also flash for football field goals",
+          "opponent_lights": "Opponent's lamps (ambience)"
         },
         "data_description": {
           "lights": "Bulbs or groups. For Globe bulbs, pick the Tuya Local ones.",
           "phone": "Used by calibration and tests.",
-          "teams": "The ones to show in the list. You can add more later."
+          "teams": "The ones to show in the list. You can add more later.",
+          "opponent_lights": "Optional. With the \"Les deux équipes\" ambience, these show the opponent's colours and the others your team's. Empty: every other lamp."
         }
       }
     },
@@ -63,6 +67,9 @@
     "number": {
       "delay": {
         "name": "TV delay"
+      },
+      "fade_speed": {
+        "name": "Fade speed"
       }
     },
     "button": {

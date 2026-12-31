@@ -98,18 +98,29 @@ def build(name: str, mood: str, reported: list[str]) -> Effect:
     )
 
 
-def ambience(name: str, reported: list[str]) -> list[RGB]:
-    """Return a team's colours for steady light: white only if nothing else."""
-    palette = [color for color in team_colors(name, reported) if color != DARK]
+def ambience(name: str, reported: list[str]) -> list:
+    """Return the team's colours a bulb can show, in fading order."""
+    return [color for color in team_colors(name, reported) if color != DARK]
+
+
+def dominants(name: str, palette: list) -> list[RGB]:
+    """Return the two main colours; white only when there is no second one."""
+    vivid = [color for color in palette if color != WHITE]
     if name == "Canadiens":
-        palette.reverse()  # red first, for a single bulb
-    colors = [_to_rgb(color) for color in palette if color != WHITE]
-    return colors or [_to_rgb(WHITE)]
+        vivid.reverse()  # red first, for a single bulb
+    if len(vivid) < 2 and WHITE in palette:
+        vivid.append(WHITE)
+    return [_to_rgb(color) for color in vivid[:2]]
 
 
-def spread(count: int, own: list[RGB], opponent: list[RGB]) -> list[RGB]:
-    """Share colours among bulbs, every other bulb for the opponent if any."""
-    if not opponent:
-        return [own[i % len(own)] for i in range(count)]
-    sides = (own, opponent)
-    return [sides[i % 2][i // 2 % len(sides[i % 2])] for i in range(count)]
+def fade(palette: list, speed: int, level: int) -> str:
+    """Return a scene fading through the colours at a 0-1000 brightness."""
+    head = f"{speed:02x}{speed:02x}02"  # 02 is Tuya's gradient mode
+    level = max(10, min(1000, level))
+    units = [
+        f"{head}000000000000{level:04x}03e8"
+        if color == WHITE
+        else f"{head}{color[0]:04x}{color[1]:04x}{level:04x}00000000"
+        for color in palette
+    ]
+    return "0c" + "".join(units)

@@ -4,6 +4,7 @@ DOMAIN = "sport_lights"
 
 CONF_LIGHTS = "lights"
 CONF_PHONE = "phone"
+CONF_OPPONENT_LIGHTS = "opponent_lights"
 CONF_TEAMS = "teams"
 CONF_FIELD_GOALS = "field_goals"
 
@@ -20,6 +21,8 @@ AMBIENCE_NONE = "Aucune"
 AMBIENCE_OWN = "Mon équipe"
 AMBIENCE_BOTH = "Les deux équipes"
 AMBIENCES = [AMBIENCE_NONE, AMBIENCE_OWN, AMBIENCE_BOTH]
+
+DEFAULT_FADE_SPEED = 10
 
 FLASH_SECONDS = 10
 DEFAULT_DELAY = 45

@@ -8,6 +8,7 @@ from homeassistant.helpers import selector
 from .const import (
     CONF_FIELD_GOALS,
     CONF_LIGHTS,
+    CONF_OPPONENT_LIGHTS,
     CONF_PHONE,
     CONF_TEAMS,
     DEFAULT_TEAMS,
@@ -22,6 +23,12 @@ def _schema(current: dict) -> vol.Schema:
         {
             vol.Required(
                 CONF_LIGHTS, default=current.get(CONF_LIGHTS, vol.UNDEFINED)
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="light", multiple=True)
+            ),
+            vol.Optional(
+                CONF_OPPONENT_LIGHTS,
+                description={"suggested_value": current.get(CONF_OPPONENT_LIGHTS)},
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="light", multiple=True)
             ),
@@ -83,8 +90,10 @@ class SportLightsOptionsFlow(OptionsFlow):
         """Show the form."""
         errors = _errors(user_input) if user_input is not None else {}
         if user_input is not None and not errors:
-            # Written out so that clearing the phone wins over the first answer.
-            return self.async_create_entry(data={CONF_PHONE: None, **user_input})
+            # Written out so that a cleared field wins over the first answer.
+            return self.async_create_entry(
+                data={CONF_PHONE: None, CONF_OPPONENT_LIGHTS: [], **user_input}
+            )
         current = {**self.config_entry.data, **self.config_entry.options}
         return self.async_show_form(
             step_id="init", data_schema=_schema(user_input or current), errors=errors

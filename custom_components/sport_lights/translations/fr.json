@@ -8,12 +8,14 @@
           "lights": "Lumières",
           "phone": "Téléphone à aviser",
           "teams": "Tes équipes",
-          "field_goals": "Flasher aussi pour les placements au football"
+          "field_goals": "Flasher aussi pour les placements au football",
+          "opponent_lights": "Lampes de l'adversaire (ambiance)"
         },
         "data_description": {
           "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
           "phone": "Sert à la calibration et aux tests.",
-          "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard."
+          "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard.",
+          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux."
         }
       }
     },
@@ -34,12 +36,14 @@
           "lights": "Lumières",
           "phone": "Téléphone à aviser",
           "teams": "Tes équipes",
-          "field_goals": "Flasher aussi pour les placements au football"
+          "field_goals": "Flasher aussi pour les placements au football",
+          "opponent_lights": "Lampes de l'adversaire (ambiance)"
         },
         "data_description": {
           "lights": "Ampoules ou groupes. Pour les Globe, choisis celles de Tuya Local.",
           "phone": "Sert à la calibration et aux tests.",
-          "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard."
+          "teams": "Celles que tu veux voir dans la liste. Tu pourras en ajouter plus tard.",
+          "opponent_lights": "Facultatif. Avec l'ambiance « Les deux équipes », ces lampes prennent les couleurs de l'adversaire et les autres, celles de ton équipe. Vide : une sur deux."
         }
       }
     },
@@ -63,6 +67,9 @@
     "number": {
       "delay": {
         "name": "Délai télé"
+      },
+      "fade_speed": {
+        "name": "Vitesse du dégradé"
       }
     },
     "button": {

@@ -6,7 +6,7 @@ Intégration Home Assistant : tes lumières flashent aux couleurs de ton équipe
 
 1. Paramètres > Marketplace > icône d'ajout par lien : `https://github.com/charlie2002-ca/sport-lights`, type **Intégration**.
 2. Redémarre Home Assistant.
-3. Paramètres > Appareils et services > Ajouter une intégration > **Sport Lights**. Choisis tes lumières, ton téléphone et tes équipes.
+3. Paramètres > Appareils et services > Ajouter une intégration > **Sport Lights**. Choisis tes lumières, ton téléphone et tes équipes. « Lampes de l'adversaire » sert à placer les deux équipes où tu veux dans la pièce.
 
 Il faut Home Assistant 2026.11 ou plus récent.
 
@@ -16,7 +16,8 @@ Il faut Home Assistant 2026.11 ou plus récent.
 | --- | --- |
 | **J'écoute** | L'équipe que tu regardes. `Aucun` arrête tout. |
 | **Effet** | Équipe (ses couleurs), Lumière de but (rouge), Party ou Tranquille (sans flash). |
-| **Ambiance** | Garde les lumières aux couleurs de ton équipe, ou des deux équipes, pendant le match, sans flash. Elles reviennent comme avant à la fin. |
+| **Ambiance** | Garde les lumières aux couleurs de ton équipe, ou des deux équipes, pendant le match. Les ampoules Tuya Local (Globe) font un fondu lent entre les couleurs; les autres (NOMA) prennent chacune une couleur dominante. Tout revient comme avant à la fin. |
+| **Vitesse du dégradé** | Vitesse du fondu, de 1 (très lent) à 100. |
 | **Effets pour l'adversaire** | Flashe aussi quand l'autre équipe marque, à ses couleurs. |
 | **Délai télé** | Le retard de ta télé sur le pointage en direct. |
 | **Calibrer** | Mesure ce délai pendant un match. Pèse une fois, attends l'avis sur ton téléphone, puis pèse encore quand ta télé affiche la même heure de jeu. |
