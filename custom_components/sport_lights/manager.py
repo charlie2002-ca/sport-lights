@@ -57,7 +57,7 @@ ERROR_POLL = 60
 SOON = timedelta(minutes=10)
 CALIBRATION_TIMEOUT = 180
 SCENE = "Scene"
-PREVIEW_SECONDS = 8
+PREVIEW_SECONDS = 30
 AMBIENCE_BRIGHTNESS = 50
 
 
@@ -103,6 +103,7 @@ class SportLights:
         self._started = False
         self._looked = False
         self._previewing = False
+        self._preview: asyncio.Task | None = None
         self._ambient: Saved | None = None
         self._painted: set[str] = set()
         self._scheme: tuple | None = None
@@ -531,14 +532,15 @@ class SportLights:
         async with self._flash_lock:
             if not self._started:
                 return
+            if self._previewing:
+                await self._paint()  # follow a setting changed during the test
+                return
             if self.ambience != AMBIENCE_NONE:
                 if self.team in TEAMS and not self._looked:
                     return  # not known yet whether a game is on
                 if self._live:
                     await self._paint()
                     return
-                if self._previewing:
-                    return  # the test puts the lights back itself
             await self._end_ambience()
 
     def _ambience_scheme(self) -> tuple:
@@ -655,25 +657,37 @@ class SportLights:
 
     # Buttons
 
-    async def test(self) -> None:
-        """Show the effect as during a game, and report on the phone."""
-        preview = self.ambience != AMBIENCE_NONE and self._ambient is None
-        self._previewing = self._previewing or preview
+    async def test_goal(self) -> None:
+        """Flash now, over the ambience if it is on, and report on the phone."""
+        await self.notify("Test but", await self.flash())
+
+    async def test_ambience(self) -> None:
+        """Show the ambience for a while, or stop showing it."""
+        if self._preview and not self._preview.done():
+            self._preview.cancel()
+            return
+        if self._live and self.ambience != AMBIENCE_NONE:
+            await self.notify("Test ambiance", "Elle est déjà allumée pour le match.")
+            return
+        self._preview = self._spawn(self._show_ambience(), "preview")
+
+    async def _show_ambience(self) -> None:
+        self._previewing = True
         try:
-            if preview:
-                async with self._flash_lock:
-                    await self._paint()
-                    await asyncio.sleep(PREVIEW_SECONDS)
-            message = await self.flash()
-            if preview:
-                await asyncio.sleep(PREVIEW_SECONDS)
+            async with self._flash_lock:
+                await self._paint()
+            message = f"{PREVIEW_SECONDS} secondes. Pèse encore pour arrêter."
+            if not self._painted:
+                message = "Aucune lumière disponible."
+            elif self.ambience == AMBIENCE_BOTH and not self.opponent:
+                message += " Pas d'adversaire connu, donc juste ton équipe."
+            await self.notify("Test ambiance", message)
+            await asyncio.sleep(PREVIEW_SECONDS)
         finally:
-            if preview:
-                self._previewing = False
-                async with self._flash_lock:
-                    if not self._live:
-                        await self._end_ambience()
-        await self.notify("Test", message)
+            self._previewing = False
+            async with self._flash_lock:
+                if not self._live or self.ambience == AMBIENCE_NONE:
+                    await self._end_ambience()
 
     async def calibrate(self) -> None:
         """Start measuring the TV delay, or finish on the second press."""

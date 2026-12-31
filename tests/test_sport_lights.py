@@ -568,18 +568,47 @@ def test_ambience_survives_reload_and_a_crash(tmp_path, monkeypatch):
 def test_ambience_reaches_a_late_bulb_and_the_test_button(tmp_path, monkeypatch):
     async def scenario(w):
         before = looks(w)
-        monkeypatch.setattr(manager, "PREVIEW_SECONDS", 0.2)
-        await w.do("select", "select_option", "ambience", option="Mon équipe")
+        # Works with the ambience set to none, and stops on a second press.
+        await w.do("button", "press", "test_ambience")
+        await w.until(lambda: fading(w, "g1") and "Pèse encore" in w.messages[-1])
+        assert color(w, "noma") == (255, 0, 0)
+        # Settings follow live, and a goal can be tried on top.
+        await w.do("number", "set_value", "fade_speed", value=2)
+        await w.until(lambda: text(w, "g1").startswith("0c020202"))
+        fade = text(w, "g1")
         await w.do("button", "press", "test")
+        assert effects.CANADIENS_CODE in w.scenes()
+        assert fading(w, "g1") and text(w, "g1") == fade
+        await w.do("button", "press", "test_ambience")
+        await w.until(lambda: w.manager._preview.done())
         assert looks(w) == before
-        codes = w.scenes()
-        # Fade, flash, fade again: the same path as a goal.
-        assert codes.index(effects.CANADIENS_CODE) in (1, 2)
-        assert codes[0][2:8] == codes[-1][2:8] == "0a0a02"
+        # Left alone, it ends by itself.
+        monkeypatch.setattr(manager, "PREVIEW_SECONDS", 0.2)
+        await w.do("select", "select_option", "ambience", option="Les deux équipes")
+        await w.do("button", "press", "test_ambience")
+        await w.until(lambda: "Pas d'adversaire" in w.messages[-1])
+        await w.until(lambda: w.manager._preview.done())
+        assert looks(w) == before
+        await w.do("select", "select_option", "ambience", option="Mon équipe")
         await watch(w, "Canadiens")
         await w.until(lambda: color(w, "noma") == (255, 0, 0))
         w.hass.states.async_set("light.dead", "on", {"rgb_color": (5, 5, 5)})
         await w.until(lambda: color(w, "dead") == (0, 0, 255))
+
+    run(scenario, tmp_path, monkeypatch)
+
+
+def test_ambience_button_during_a_game(tmp_path, monkeypatch):
+    async def scenario(w):
+        before = looks(w)
+        await watch(w, "Canadiens")
+        await w.do("button", "press", "test_ambience")
+        await w.until(lambda: fading(w, "g1"))
+        await asyncio.sleep(0.4)
+        assert fading(w, "g1"), "reading the score does not cut it short"
+        entry = w.hass.config_entries.async_entries(DOMAIN)[0]
+        await w.hass.config_entries.async_unload(entry.entry_id)
+        assert looks(w) == before
 
     run(scenario, tmp_path, monkeypatch)
 

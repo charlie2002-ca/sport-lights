@@ -77,7 +77,10 @@
         "name": "Calibrate"
       },
       "test": {
-        "name": "Test"
+        "name": "Test goal"
+      },
+      "test_ambience": {
+        "name": "Test ambience"
       }
     },
     "sensor": {

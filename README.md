@@ -21,7 +21,8 @@ Il faut Home Assistant 2026.11 ou plus récent.
 | **Effets pour l'adversaire** | Flashe aussi quand l'autre équipe marque, à ses couleurs. |
 | **Délai télé** | Le retard de ta télé sur le pointage en direct. |
 | **Calibrer** | Mesure ce délai pendant un match. Pèse une fois, attends l'avis sur ton téléphone, puis pèse encore quand ta télé affiche la même heure de jeu. |
-| **Tester** | Fait l'effet tout de suite. |
+| **Test but** | Fait l'effet d'un but tout de suite, par-dessus l'ambiance si elle est allumée. |
+| **Test ambiance** | Montre l'ambiance 30 secondes. Pèse encore pour arrêter. |
 | **Match** | Match en cours ou prochain match, contre qui, jamais le pointage. |
 
 Au football, l'effet part aux touchés. Une option ajoute les placements.
